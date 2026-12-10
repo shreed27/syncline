@@ -1,0 +1,16 @@
+# Hourly drift checks, fix-PR sync and monthly reports. Render's free plan sleeps when idle, so the API can't keep its
+# own timer; this wakes it every hour. Needs repo secrets SYNCLINE_API_URL and CRON_SECRET (set by scripts/deploy-render.sh).
+name: hourly
+on:
+  schedule: [{ cron: "5 * * * *" }]
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run the hourly job on the API
+        if: ${{ env.API != '' }}
+        run: curl -fsS -m 120 --retry 4 --retry-delay 30 --retry-all-errors -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API/cron/hourly"
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          API: ${{ secrets.SYNCLINE_API_URL }}

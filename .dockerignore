@@ -1,0 +1,17 @@
+# Only syncline-backend/app, its requirements and the shared plan list are copied; keep the rest (and all secrets) out.
+.git
+**/node_modules
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/dist
+**/.env
+**/.env.*
+**/*.pem
+**/service-account*.json
+.deploy
+Syncline-brand-kit
+syncline-frontend/src
+syncline-frontend/public
+*.jpeg
+*.png

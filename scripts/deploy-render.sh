@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch on Render's free plan: push the API to a private GitHub repo, create the Render web service from it, wire the
+# Launch on Render's free plan: push this repo to GitHub, create the Render web service from it, wire the
 # Dodo + GitHub webhooks, schedule hourly checks with GitHub Actions, and switch syncline.web.app to the real app with
 # live payments. Secrets come from syncline-backend/.env and are never printed.
 #
@@ -16,7 +16,7 @@ SA=${FIREBASE_SA:-$HOME/.syncline-secrets/firebase-sa.json}
 PEM=syncline-backend/github-app.pem
 NAME=${RENDER_SERVICE:-syncline-api-sx27}
 GH_USER=$(gh api user -q .login)
-REPO="$GH_USER/syncline-api"
+REPO="$GH_USER/syncline"
 
 # ---- Preflight ----
 [ -f "$SA" ] || { echo "Missing the Firebase key at $SA (Firebase console → Project settings → Service accounts → Generate new private key)."; exit 1; }
@@ -38,35 +38,13 @@ PY
   fi
 done
 
-# ---- Code: a private repo with just the API ----
-STAGE=.deploy/syncline-api
-mkdir -p "$STAGE"
-[ -d "$STAGE/.git" ] || git -C "$STAGE" init -q -b main
-rsync -a --delete --exclude __pycache__ syncline-backend/app/ "$STAGE/app/"
-cp syncline-backend/requirements.txt syncline-backend/Dockerfile syncline-backend/.dockerignore "$STAGE/"
-cp syncline-frontend/shared/plans.json "$STAGE/plans.json"
-printf '.env\n*.pem\nservice-account*.json\n__pycache__/\n.venv/\n' > "$STAGE/.gitignore"
-mkdir -p "$STAGE/.github/workflows"
-cat > "$STAGE/.github/workflows/hourly.yml" <<'YML'
-# Hourly drift checks, PR sync and monthly reports. Free Render services sleep when idle, so the API can't run its own timer.
-name: hourly
-on:
-  schedule: [{ cron: "5 * * * *" }]
-  workflow_dispatch:
-jobs:
-  tick:
-    runs-on: ubuntu-latest
-    steps:
-      - run: curl -fsS -m 120 --retry 4 --retry-delay 30 --retry-all-errors -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API/cron/hourly"
-        env:
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          API: ${{ secrets.SYNCLINE_API_URL }}
-YML
-git -C "$STAGE" add -A
-git -C "$STAGE" -c user.name="$GH_USER" -c user.email="$GH_USER@users.noreply.github.com" commit -qm "Deploy $(date -u +%Y-%m-%dT%H:%MZ)" || true
-gh repo view "$REPO" > /dev/null 2>&1 || gh repo create "$REPO" --private --description "Syncline API" > /dev/null
-git -C "$STAGE" -c credential.helper='!gh auth git-credential' push -q "https://github.com/$REPO.git" main
-echo "Code pushed to github.com/$REPO (private)"
+# ---- Code: push this repo (Render builds the API from the root Dockerfile) ----
+if [ -n "$(git status --porcelain)" ]; then
+  git add -A
+  git -c user.name="$GH_USER" -c user.email="$GH_USER@users.noreply.github.com" commit -qm "Deploy $(date -u +%Y-%m-%dT%H:%MZ)"
+fi
+git -c credential.helper='!gh auth git-credential' push -q origin main
+echo "Code pushed to github.com/$REPO"
 
 # ---- Render service ----
 URL="https://$NAME.onrender.com"
@@ -88,6 +66,8 @@ PY
 )
   OUT=$(render services create --name "$NAME" --type web_service --repo "https://github.com/$REPO" --branch main \
     --runtime docker --plan free --region oregon --health-check-path /health \
+    --build-filter-path "syncline-backend/app/**" --build-filter-path "syncline-backend/requirements.txt" \
+    --build-filter-path "syncline-frontend/shared/plans.json" --build-filter-path Dockerfile \
     "${ARGS[@]}" --secret-file "firebase.json:$SA" --secret-file "github-app.pem:$PEM" --confirm -o json)
   ID=$("$PY" -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('service',d).get('id',''))" "$OUT")
   REAL=$("$PY" -c "import json,sys; d=json.loads(sys.argv[1]); s=d.get('service',d); print((s.get('serviceDetails') or {}).get('url',''))" "$OUT")
