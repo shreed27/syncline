@@ -1,0 +1,122 @@
+{
+  "_comment": "What each plan includes. The Python backend and the dashboard both read this file. Prices are USD per 3-month cycle; launchPrice applies to the first cycle. repos/docsSites null = unlimited.",
+  "featureLabels": {
+    "dailyCheck": "Daily drift check",
+    "fixPrs": "One-click fix PRs",
+    "mergeChecks": "Checks on every merged PR",
+    "emailDigest": "Email digest",
+    "slackDigest": "Slack digest",
+    "ownerRouting": "Flags routed to owners",
+    "ask": "Ask from Slack, Claude, ChatGPT, Cursor",
+    "healthScore": "Docs health score",
+    "tickets": "Jira and Linear tickets",
+    "apiSpecChecks": "Checks against your API spec",
+    "styleRules": "Your own style rules",
+    "monthlyReports": "Monthly health reports",
+    "prioritySupport": "Priority support",
+    "sso": "Single sign-on",
+    "auditLog": "Audit log",
+    "prComments": "Docs warnings on pull requests",
+    "changelog": "Changelog drafts"
+  },
+  "plans": {
+    "none": {
+      "name": "No plan",
+      "price": 0,
+      "launchPrice": 0,
+      "repos": 0,
+      "docsSites": 0,
+      "historyDays": 0,
+      "features": []
+    },
+    "starter": {
+      "name": "Starter",
+      "price": 49,
+      "launchPrice": 19,
+      "repos": 3,
+      "docsSites": 1,
+      "historyDays": 30,
+      "features": [
+        "dailyCheck",
+        "fixPrs"
+      ]
+    },
+    "team": {
+      "name": "Team",
+      "price": 149,
+      "launchPrice": 59,
+      "repos": 6,
+      "docsSites": 2,
+      "historyDays": 90,
+      "features": [
+        "dailyCheck",
+        "fixPrs",
+        "mergeChecks",
+        "changelog",
+        "prComments",
+        "emailDigest",
+        "slackDigest",
+        "ownerRouting",
+        "ask",
+        "healthScore"
+      ]
+    },
+    "business": {
+      "name": "Business",
+      "price": 499,
+      "launchPrice": 199,
+      "repos": 15,
+      "docsSites": 5,
+      "historyDays": 365,
+      "features": [
+        "dailyCheck",
+        "fixPrs",
+        "mergeChecks",
+        "changelog",
+        "prComments",
+        "emailDigest",
+        "slackDigest",
+        "ownerRouting",
+        "ask",
+        "healthScore",
+        "tickets",
+        "apiSpecChecks",
+        "styleRules",
+        "monthlyReports",
+        "prioritySupport"
+      ]
+    },
+    "enterprise": {
+      "name": "Enterprise",
+      "price": 0,
+      "launchPrice": 0,
+      "repos": null,
+      "docsSites": null,
+      "historyDays": 730,
+      "features": [
+        "dailyCheck",
+        "fixPrs",
+        "mergeChecks",
+        "changelog",
+        "prComments",
+        "emailDigest",
+        "slackDigest",
+        "ownerRouting",
+        "ask",
+        "healthScore",
+        "tickets",
+        "apiSpecChecks",
+        "styleRules",
+        "monthlyReports",
+        "prioritySupport",
+        "sso",
+        "auditLog"
+      ]
+    }
+  },
+  "paid": [
+    "starter",
+    "team",
+    "business"
+  ]
+}

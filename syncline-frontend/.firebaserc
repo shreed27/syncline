@@ -1,0 +1,18 @@
+{
+  "projects": {
+    "default": "syncline-app-xj5b1"
+  },
+  "targets": {
+    "syncline-app-xj5b1": {
+      "hosting": {
+        "landing": [
+          "syncline"
+        ],
+        "app": [
+          "syncline-app-xj5b1"
+        ]
+      }
+    }
+  },
+  "etags": {}
+}

@@ -1,0 +1,24 @@
+# OS / editor
+.DS_Store
+WhatsApp Image*
+
+# Dependencies and build output
+node_modules/
+.venv/
+__pycache__/
+.pytest_cache/
+dist/
+dist-single/
+.firebase/
+*.tsbuildinfo
+.deploy/
+
+# Secrets: never commit these
+.env
+.env.*
+!.env.example
+!syncline-frontend/.env.production
+*.pem
+*.key
+service-account*.json
+firebase-sa*.json

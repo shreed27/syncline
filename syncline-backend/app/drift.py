@@ -1,0 +1,943 @@
+"""The drift check: read what changed in each product repo (or, in an audit, the code as it is), find doc statements
+and examples that are now wrong or features with no docs, and record flags with the proof from both sides."""
+import base64
+import fnmatch
+import re
+import statistics
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from . import ai, integrations, webdocs
+from .core import get_secrets, has, now_ms, plan_limits, recompute_health, ws_ref
+from .firebase import db
+from .github import Gh
+
+DOC_EXT = (".md", ".mdx", ".markdown", ".rst")
+SKIP_FILE = re.compile(r"(^|/)(node_modules|vendor|dist|build|\.next|coverage)/|(\.lock|lock\.json|lock\.yaml|\.min\.js|\.map|\.svg|\.png|\.jpe?g|\.gif|\.ico|\.woff2?|\.snap)$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Cargo\.lock|go\.sum)$")
+# Markdown that isn't documentation of how the product works.
+NOT_DOCS = re.compile(r"(^|/)(changelog|changes|history|license|licence|code_of_conduct|contributing|security|authors|notice)[^/]*$|(^|/)\.github/", re.I)
+DOCS_FOLDERS = ("docs", "doc", "documentation", "website/docs", "content/docs", "pages/docs", "src/content/docs")
+SOURCE_EXT = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".swift", ".c", ".h", ".cpp",
+              ".scala", ".ex", ".sol", ".yaml", ".yml", ".toml", ".proto", ".graphql")
+TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec|e2e|fixtures?|examples?|\.github|scripts)/|(_test|\.test|\.spec|_spec)\.[a-z]+$", re.I)
+
+MAX_DIFF_CHARS = 400_000  # roughly 100k tokens
+MAX_PAGE_CHARS = 120_000
+AUDIT_PAGES = 20  # pages per repo in a baseline audit
+AUDIT_CODE_CHARS = 150_000
+LINK_SCAN_PAGES = 80  # pages searched for the same wrong text elsewhere
+FIRST_CHECK_COMMITS = 30
+
+
+def doc_pages(tree: list[dict], prefix: str) -> list[str]:
+    """Documentation pages in a repo tree: under `prefix` (or anywhere when empty), skipping vendored and non-docs files."""
+    prefix = prefix.strip("/")
+    return [t["path"] for t in tree
+            if t["type"] == "blob" and t["path"].lower().endswith(DOC_EXT)
+            and (not prefix or t["path"].startswith(prefix + "/"))
+            and not SKIP_FILE.search(t["path"]) and not NOT_DOCS.search(t["path"])]
+
+
+def source_files(tree: list[dict]) -> list[str]:
+    return [t["path"] for t in tree if t["type"] == "blob" and t["path"].lower().endswith(SOURCE_EXT)
+            and not SKIP_FILE.search(t["path"]) and not TEST_FILE.search(t["path"])]
+
+
+def ignored(path: str, patterns: list[str] | None) -> bool:
+    """True when `path` matches one of the workspace's ignore patterns (globs like docs/internal/** or *.generated.ts)."""
+    for pat in patterns or []:
+        pat = pat.strip().lstrip("/")
+        if not pat:
+            continue
+        if pat.endswith("/"):
+            pat += "**"
+        if fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(path, pat.replace("**/", "")) or (pat.endswith("/**") and path.startswith(pat[:-2])):
+            return True
+    return False
+
+
+def suggest_docs_folder(tree: list[dict]) -> str:
+    """The usual docs folder when the repo has one with pages in it, else the whole repo."""
+    for folder in DOCS_FOLDERS:
+        if doc_pages(tree, folder):
+            return folder
+    return ""
+
+
+# ---------- Docs sources: a folder in a repo, or a published site ----------
+
+class Docs:
+    """The pages of one docs site, from its GitHub repo or its public URL. Page texts are cached for the run."""
+
+    def __init__(self, gh: Gh, site: dict, ignore: list[str] | None = None):
+        self.gh, self.site, self.ignore = gh, site, ignore or []
+        self.is_url = not site.get("repo")
+        self._pages: list[str] | None = None
+        self._text: dict[str, str | None] = {}
+
+    @property
+    def can_pr(self) -> bool:
+        return not self.is_url
+
+    @property
+    def label(self) -> str:
+        return self.site.get("baseUrl", "") if self.is_url else f"{self.site['repo']}/{self.site.get('path') or ''}".rstrip("/")
+
+    def pages(self) -> list[str]:
+        if self._pages is None:
+            if self.is_url:
+                self._pages = [webdocs.page_id(u, self.site["baseUrl"]) for u in webdocs.list_pages(self.site["baseUrl"])]
+            else:
+                tree = self.gh.get(f"/repos/{self.site['repo']}/git/trees/{self.site['branch']}", recursive=1) or {}
+                self._pages = doc_pages(tree.get("tree", []), self.site.get("path", ""))
+            self._pages = [p for p in self._pages if not ignored(p, self.ignore)]
+        return self._pages
+
+    def text(self, page: str) -> str | None:
+        if page not in self._text:
+            try:
+                t = webdocs.page_text(webdocs.page_url(self.site, page)) if self.is_url else self.gh.raw_file(self.site["repo"], page, self.site["branch"])
+            except HTTPException:
+                t = None
+            self._text[page] = t[:MAX_PAGE_CHARS] if t else None
+        return self._text[page]
+
+    def public_url(self, page: str) -> str | None:
+        return webdocs.page_url(self.site, page) if self.is_url else _docs_url(self.site, page)
+
+    def source_url(self, page: str, line: int | None) -> str:
+        if self.is_url:
+            return webdocs.page_url(self.site, page)
+        return f"https://github.com/{self.site['repo']}/blob/{self.site['branch']}/{page}" + (f"#L{line}" if line else "")
+
+
+def _docs_url(site: dict, path: str) -> str | None:
+    base = (site.get("baseUrl") or "").rstrip("/")
+    if not base:
+        return None
+    rel = path[len(site.get("path", "").strip("/")):].lstrip("/") if site.get("path") else path
+    rel = re.sub(r"(/?index)?\.(mdx?|markdown|rst)$", "", rel)
+    return f"{base}/{rel}" if rel else base
+
+
+# ---------- Background runs ----------
+
+pool = ThreadPoolExecutor(max_workers=4)
+_running: set[str] = set()
+_running_lock = threading.Lock()
+
+
+def queue_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> bool:
+    """Start a check (trigger "audit" for a full baseline scan) in the background unless one is already running."""
+    with _running_lock:
+        if ws_id in _running:
+            return False
+        _running.add(ws_id)
+    pool.submit(_run_safely, ws_id, trigger, repo_ids)
+    return True
+
+
+def _run_safely(ws_id: str, trigger: str, repo_ids: list[str] | None):
+    try:
+        run_check(ws_id, trigger, repo_ids)
+    except Exception:
+        traceback.print_exc()
+    finally:
+        with _running_lock:
+            _running.discard(ws_id)
+
+
+def run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> None:
+    with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id):
+        _run_check(ws_id, trigger, repo_ids)
+
+
+# ---------- Reading code changes ----------
+
+def _diff_text(files: list[dict], total: int, ignore: list[str] | None = None) -> tuple[str, dict[str, str]]:
+    chunks, size, patches = [], 0, {}
+    for f in files:
+        if SKIP_FILE.search(f["filename"]) or not f.get("patch") or ignored(f["filename"], ignore):
+            continue
+        patches[f["filename"]] = f["patch"]
+        chunk = f"--- {f['filename']} ({f['status']})\n{f['patch']}\n"
+        if size + len(chunk) > MAX_DIFF_CHARS:
+            chunks.append(f"[diff stops here: the rest of this change is larger than one review can hold; {total} files changed in total]\n")
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return "".join(chunks), patches
+
+
+def _diff_for(gh: Gh, repo: str, branch: str, last_sha: str | None, lookback_days: int = 14, ignore: list[str] | None = None) -> dict | None:
+    """{head, diff, messages, patches, headAt} since the last check, or over the last `lookback_days` on the first check."""
+    head = gh.get(f"/repos/{repo}/commits/{branch}")
+    if not head:
+        return None
+    head_sha = head["sha"]
+    head_at = _ms(head.get("commit", {}).get("committer", {}).get("date"))
+    empty = {"head": head_sha, "diff": "", "messages": "", "patches": {}, "headAt": head_at}
+    base = last_sha
+    if not base:
+        since = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
+        commits = gh.paginate(f"/repos/{repo}/commits", sha=branch, since=since, limit=200)
+        if not commits:  # quiet repo: read its latest commits instead of nothing
+            commits = gh.paginate(f"/repos/{repo}/commits", sha=branch, limit=FIRST_CHECK_COMMITS)[:FIRST_CHECK_COMMITS]
+        if not commits:
+            return empty
+        # From the parent of the oldest commit read; a brand-new repo starts at its first commit.
+        base = commits[-1]["parents"][0]["sha"] if commits[-1].get("parents") else commits[-1]["sha"]
+    if base == head_sha:
+        return empty
+    cmp = gh.get(f"/repos/{repo}/compare/{base}...{head_sha}")
+    if not cmp:
+        return empty
+    messages = "\n".join(f"- {c['commit']['message'].splitlines()[0]}" for c in cmp.get("commits", [])[-100:])
+    diff, patches = _diff_text(cmp.get("files", []), len(cmp.get("files", [])), ignore)
+    return {"head": head_sha, "diff": diff, "messages": messages, "patches": patches, "headAt": head_at}
+
+
+def _ms(iso: str | None) -> int | None:
+    if not iso:
+        return None
+    try:
+        return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+# ---------- Proof ----------
+
+def _lines(quote: str) -> list[str]:
+    return [ln.strip() for ln in quote.splitlines() if ln.strip()]
+
+
+def _quote_in(quote: str, text: str) -> bool:
+    ls = _lines(quote)
+    return bool(ls) and all(ln in text for ln in ls)
+
+
+def _line_of(text: str, snippet: str) -> int | None:
+    i = text.find(snippet)
+    if i < 0:
+        ls = _lines(snippet)
+        i = text.find(ls[0]) if ls else -1
+    return text.count("\n", 0, i) + 1 if i >= 0 else None
+
+
+def _patch_line(patch: str, quote: str) -> int | None:
+    """Line number, in the new version of a file, of `quote` inside a diff patch."""
+    want = (_lines(quote) or [""])[0]
+    if not want:
+        return None
+    line = None
+    for raw in patch.splitlines():
+        m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", raw)
+        if m:
+            line = int(m.group(1))
+            continue
+        if line is None or raw.startswith("-"):
+            continue
+        if want in raw[1:]:
+            return line
+        line += 1
+    return None
+
+
+def _evidence(f: dict, repo: str, sha: str, patches: dict[str, str] | None = None, code: dict[str, str] | None = None) -> dict:
+    """Links to the code line that proves a flag, when the AI's quote really is in that code."""
+    path, quote = (f.get("codeFile") or "").strip(), (f.get("codeQuote") or "").strip()
+    if not path or not quote:
+        return {}
+    line = None
+    if code and path in code and _quote_in(quote, code[path]):
+        line = _line_of(code[path], quote)
+    elif patches and path in patches and _quote_in(quote, patches[path]):
+        line = _patch_line(patches[path], quote)
+    else:
+        return {}
+    return {"codeFile": path, "codeQuote": quote[:500], "codeUrl": f"https://github.com/{repo}/blob/{sha}/{path}" + (f"#L{line}" if line else "")}
+
+
+def _feedback(ref, repo_id: str) -> list[str]:
+    """What the team dismissed for this repo, so the AI stops reporting the same kind of thing."""
+    out = []
+    for d in ref.collection("flags").where("repoId", "==", repo_id).where("status", "==", "dismissed").limit(60).stream():
+        f = d.to_dict()
+        why = {"not_wrong": "the docs are actually right", "intentional": "the docs differ on purpose", "internal": "it's internal, not for users"}.get(f.get("dismissReason") or "", "")
+        note = f" ({f['dismissNote']})" if f.get("dismissNote") else ""
+        out.append(f"{f.get('title')}" + (f" — {why}" if why else "") + note)
+    return out[-40:]
+
+
+def _also_on(docs: Docs, page: str, before: str) -> list[str]:
+    """Other pages that repeat the same wrong text, so one fix corrects them all."""
+    if len(before.strip()) < 12:
+        return []
+    out = []
+    for p in docs.pages()[:LINK_SCAN_PAGES]:
+        if p != page:
+            t = docs.text(p)
+            if t and before in t:
+                out.append(p)
+    return out[:20]
+
+
+# ---------- The check ----------
+
+def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> None:
+    ref = ws_ref(ws_id)
+    w = ref.get().to_dict() or {}
+    if not w.get("githubInstallationId") or not w.get("docsSites"):
+        return
+    max_repos, _ = plan_limits(w)
+    repos = [(r.id, r.to_dict()) for r in ref.collection("repos").where("enabled", "==", True).stream()]
+    repos = sorted(repos, key=lambda x: x[1].get("fullName", ""))[: int(min(max_repos, 1000))]
+    if repo_ids:
+        repos = [r for r in repos if r[0] in repo_ids]
+    sites = {s["id"]: s for s in w["docsSites"]}
+
+    run_ref = ref.collection("runs").document()
+    run_ref.set({"trigger": trigger, "startedAt": now_ms(), "reposChecked": 0, "flagsFound": 0})
+    if not ai.has_key():
+        run_ref.update({"finishedAt": now_ms(), "error": "No AI key yet. Add your Anthropic API key in Settings → AI, then run the check again."})
+        ref.update({"lastRun": {"at": now_ms(), "reposChecked": 0, "flagsFound": 0, "trigger": trigger}})
+        return
+
+    found: list[dict] = []
+    errors: list[str] = []
+    pages_total = 0
+    s = w.get("settings") or {}
+    style = s.get("styleRules", "") if has(w, "styleRules") else ""
+    ignore = s.get("ignorePaths") or []
+    checked = 0
+    try:
+        with Gh(w["githubInstallationId"]) as gh:
+            sync_prs(gh, ref)
+            docs = {sid: Docs(gh, site, ignore) for sid, site in sites.items()}
+            for d in docs.values():
+                try:
+                    if not d.pages():
+                        errors.append(f"No docs pages found in {d.label}. Check the docs location in setup")
+                except HTTPException as e:
+                    errors.append(f"{d.label}: {e.detail}")
+                    d._pages = []
+            pages_total = sum(len(d.pages()) for d in docs.values())
+            resolve_fixed(ref, docs, [r[0] for r in repos])
+            api_spec = ""
+            spec_setting = s.get("apiSpec") or ""
+            if has(w, "apiSpecChecks") and ":" in spec_setting:
+                spec_repo, spec_path = spec_setting.split(":", 1)
+                info = gh.get(f"/repos/{spec_repo}")
+                if info:
+                    api_spec = (gh.raw_file(spec_repo, spec_path, info["default_branch"]) or "")[:MAX_PAGE_CHARS]
+
+            # Don't report what's already open, has a PR, or the team dismissed.
+            seen = {(f.get("docsPath"), f.get("before") or f"undoc:{(f.get('title') or '').lower()}")
+                    for f in (d.to_dict() for d in ref.collection("flags").where("status", "in", ["open", "pr_open", "dismissed"]).stream())}
+            for repo_id, repo in repos:
+                d = docs.get(repo.get("docsSiteId")) or next(iter(docs.values()))
+                if not d.pages():
+                    continue  # nothing to compare against: keep the bookmark so these commits are read once the docs are fixed
+                ctx = {"ref": ref, "w": w, "repo_id": repo_id, "repo": repo, "docs": d, "seen": seen, "style": style, "api_spec": api_spec, "ignore": ignore}
+                try:
+                    if trigger == "audit":
+                        new = _audit_repo(gh, ctx)
+                    else:
+                        new = _diff_repo(gh, ctx)
+                    checked += 1
+                    found += new
+                except ai.AiError as e:
+                    errors.append(f"{repo['fullName']}: {e}")
+                except Exception as e:
+                    traceback.print_exc()
+                    errors.append(f"{repo['fullName']}: {type(e).__name__}")
+                run_ref.update({"reposChecked": checked, "flagsFound": len(found)})
+
+            if found and s.get("autoPr") and has(w, "fixPrs"):
+                try:
+                    open_prs(w, ws_id, [(f["id"], f) for f in found], gh=gh)
+                except Exception:
+                    traceback.print_exc()
+    except Exception as e:
+        traceback.print_exc()
+        errors.append(str(getattr(e, "detail", "")) or type(e).__name__)
+
+    finish = {"finishedAt": now_ms(), "flagsFound": len(found)}
+    if errors:
+        finish["error"] = "; ".join(errors)[:500]
+    run_ref.update(finish)
+    upd = {"lastRun": {"at": now_ms(), "reposChecked": checked, "flagsFound": len(found), "trigger": trigger}}
+    if trigger == "audit" and not errors:
+        upd["auditedAt"] = now_ms()
+    ref.update(upd)
+    recompute_health(ws_id, pages_total or None)
+    if found:
+        notify(ws_id, found)
+
+
+def _save_flag(ctx: dict, f: dict, *, kind: str, sha: str, commit_at: int | None, evidence: dict) -> dict | None:
+    """Validate one AI finding against the page and store it. None when it can't be proven or is a repeat."""
+    d: Docs = ctx["docs"]
+    repo, repo_id = ctx["repo"], ctx["repo_id"]
+    page = f.get("docsPath", "")
+    after = (f.get("after") or "").strip("\n")
+    if kind == "undocumented":
+        exists = page in d.pages()
+        new_page_ok = d.can_pr and page.lower().endswith((".md", ".mdx")) and ".." not in page and (not (d.site.get("path") or "").strip("/") or page.startswith((d.site.get("path") or "").strip("/") + "/"))
+        new_page_ok = new_page_ok and not ignored(page, ctx.get("ignore"))
+        if not after.strip() or not (exists or new_page_ok):
+            return None
+        key = (page, f"undoc:{(f.get('title') or '').lower()}")
+        text = d.text(page) if exists else ""
+        before, line = "", (text.count("\n") + 1 if text else 1)
+    else:
+        text = d.text(page)
+        before = f.get("before") or ""
+        # Only keep what we can prove: the quoted text must be on the page, exactly.
+        if not text or not before.strip() or before not in text or before == f.get("after"):
+            return None
+        key = (page, before)
+        line = _line_of(text, before)
+    if key in ctx["seen"]:
+        return None
+    ctx["seen"].add(key)
+    w = ctx["w"]
+    flag = {
+        "kind": kind, "repoId": repo_id, "repo": repo["fullName"], "commitSha": sha[:7],
+        "commitUrl": f"https://github.com/{repo['fullName']}/commit/{sha}",
+        "docsSiteId": d.site["id"], "docsRepo": d.site.get("repo") or d.site.get("baseUrl", ""), "docsPath": page,
+        "title": (f.get("title") or "")[:200], "reason": (f.get("reason") or "")[:1000], "severity": f.get("severity") or "low",
+        "before": before, "after": after, "status": "open", "createdAt": now_ms(), "updatedAt": now_ms(),
+        "docsSourceUrl": d.source_url(page, line), **evidence,
+    }
+    if commit_at:
+        flag["commitAt"] = commit_at
+    url = d.public_url(page)
+    if url:
+        flag["docsUrl"] = url
+    if kind != "undocumented":
+        also = _also_on(d, page, before)
+        if also:
+            flag["alsoOn"] = also
+    if has(w, "ownerRouting") and repo.get("owner"):
+        flag["owner"] = repo["owner"]
+    doc = ctx["ref"].collection("flags").document()
+    doc.set(flag)
+    return {**flag, "id": doc.id}
+
+
+def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
+    repo, d = ctx["repo"], ctx["docs"]
+    got = _diff_for(gh, repo["fullName"], repo.get("defaultBranch", "main"), repo.get("lastCheckedSha"), 14, ctx.get("ignore"))
+    if not got:
+        return []
+    new: list[dict] = []
+    if got["diff"].strip():
+        pages_all = d.pages()
+        paths = ai.pick_pages(got["diff"], got["messages"], pages_all)
+        pages = {p: t for p in paths if (t := d.text(p))}
+        flags, missing = ai.find_flags(repo=repo["fullName"], diff=got["diff"], commit_messages=got["messages"], pages=pages,
+                                       all_pages=pages_all, style_rules=ctx["style"], api_spec=ctx["api_spec"],
+                                       feedback=_feedback(ctx["ref"], ctx["repo_id"]))
+        for f in flags:
+            saved = _save_flag(ctx, f, kind=f.get("kind") or "statement", sha=got["head"], commit_at=got["headAt"],
+                               evidence=_evidence(f, repo["fullName"], got["head"], patches=got["patches"]))
+            if saved:
+                new.append(saved)
+        for f in missing:
+            saved = _save_flag(ctx, f, kind="undocumented", sha=got["head"], commit_at=got["headAt"],
+                               evidence=_evidence(f, repo["fullName"], got["head"], patches=got["patches"]))
+            if saved:
+                new.append(saved)
+    ctx["ref"].collection("repos").document(ctx["repo_id"]).update({"lastCheckedSha": got["head"], "lastCheckedAt": now_ms()})
+    return new
+
+
+def _audit_repo(gh: Gh, ctx: dict) -> list[dict]:
+    """Baseline audit: every docs page (up to AUDIT_PAGES) against the code that defines what it describes, as it is now."""
+    repo, d = ctx["repo"], ctx["docs"]
+    branch = repo.get("defaultBranch", "main")
+    head = gh.get(f"/repos/{repo['fullName']}/commits/{branch}")
+    if not head:
+        return []
+    sha = head["sha"]
+    tree = (gh.get(f"/repos/{repo['fullName']}/git/trees/{sha}", recursive=1) or {}).get("tree", [])
+    code_paths = [p for p in source_files(tree) if not ignored(p, ctx.get("ignore"))][:1500]
+    new: list[dict] = []
+    if code_paths:
+        pages = sorted(d.pages(), key=lambda p: (p.count("/"), p))[:AUDIT_PAGES]
+        heads = {p: t[:800] for p in pages if (t := d.text(p))}
+        mapping = ai.map_pages_to_code(heads, code_paths) if heads else {}
+        feedback = _feedback(ctx["ref"], ctx["repo_id"])
+        for page, files in mapping.items():
+            code, size = {}, 0
+            for f in files:
+                t = gh.raw_file(repo["fullName"], f, sha)
+                if t and size + len(t) <= AUDIT_CODE_CHARS:
+                    code[f] = t
+                    size += len(t)
+            text = d.text(page)
+            if not code or not text:
+                continue
+            for f in ai.audit_page(repo=repo["fullName"], page_path=page, page_text=text, code=code,
+                                   style_rules=ctx["style"], api_spec=ctx["api_spec"], feedback=feedback):
+                f["docsPath"] = page
+                saved = _save_flag(ctx, f, kind=f.get("kind") or "statement", sha=sha, commit_at=None,
+                                   evidence=_evidence(f, repo["fullName"], sha, code=code))
+                if saved:
+                    new.append(saved)
+    ctx["ref"].collection("repos").document(ctx["repo_id"]).update({"lastCheckedSha": sha, "lastCheckedAt": now_ms(), "auditedAt": now_ms()})
+    return new
+
+
+# ---------- Fix pull requests ----------
+
+def _apply(text: str | None, flag: dict, page: str) -> str | None:
+    """The page after this flag's fix, or None when the fix no longer applies."""
+    if flag.get("kind") == "undocumented":
+        if page != flag["docsPath"]:
+            return None
+        return (text.rstrip("\n") + "\n\n" if text else "") + flag["after"].strip("\n") + "\n"
+    if text is None or flag["before"] not in text:
+        return None
+    return text.replace(flag["before"], flag["after"], 1)
+
+
+def _pr_body(flags: list[tuple[str, dict]]) -> str:
+    out = []
+    for _id, f in flags:
+        pages = [f["docsPath"]] + (f.get("alsoOn") or [])
+        out.append(f"### {f['title']}\n{f['reason']}\n\n" + "**Pages:** " + ", ".join(f"`{p}`" for p in pages)
+                   + (f"\n**Code:** [{f['codeFile']}]({f['codeUrl']})" if f.get("codeUrl") else "")
+                   + (f"\n**Change:** {f['commitUrl']}" if f.get("commitUrl") else "")
+                   + ("\n\n_New section, written from the code change._" if f.get("kind") == "undocumented"
+                      else f"\n\n```diff\n- {f['before']}\n+ {f['after']}\n```"))
+    return "\n\n".join(out) + "\n\n_Opened by Syncline. Review it like any other pull request._"
+
+
+def open_prs(w: dict, ws_id: str, flags: list[tuple[str, dict]], gh: Gh | None = None) -> list[dict]:
+    """One pull request per docs repo with every fix that still applies. Returns [{prUrl, prNumber, flagIds, skipped}]."""
+    sites = {s["id"]: s for s in w.get("docsSites", [])}
+    by_site: dict[str, list[tuple[str, dict]]] = {}
+    for fid, f in flags:
+        site = sites.get(f.get("docsSiteId"))
+        if site and site.get("repo") and f.get("status", "open") == "open":
+            by_site.setdefault(site["id"], []).append((fid, f))
+    results = []
+    own = gh is None
+    gh = gh or Gh(w["githubInstallationId"])
+    try:
+        for sid, items in by_site.items():
+            site = sites[sid]
+            files: dict[str, tuple[str | None, str | None]] = {}  # path -> (text, sha)
+            changed: dict[str, str] = {}
+            applied, skipped = [], []
+            for fid, f in items:
+                ok = False
+                for page in [f["docsPath"]] + (f.get("alsoOn") or []):
+                    if page not in files:
+                        got = gh.file_with_sha(site["repo"], page, site["branch"])
+                        files[page] = got if got else (None, None)
+                    cur = changed.get(page, files[page][0])
+                    nxt = _apply(cur, f, page)
+                    if nxt is not None:
+                        changed[page] = nxt
+                        ok = True
+                (applied if ok else skipped).append((fid, f))
+            if not applied:
+                results.append({"site": sid, "flagIds": [], "skipped": [fid for fid, _ in skipped]})
+                continue
+            base = gh.get(f"/repos/{site['repo']}/git/ref/heads/{site['branch']}")
+            if not base:
+                raise HTTPException(400, f"The branch {site['branch']} doesn't exist in {site['repo']} anymore. Update the docs location in setup.")
+            branch = f"syncline/fix-{applied[0][0][:8]}-{int(time.time()) % 100000}"
+            gh.post(f"/repos/{site['repo']}/git/refs", {"ref": f"refs/heads/{branch}", "sha": base["object"]["sha"]})
+            for page, text in changed.items():
+                body = {"message": f"docs: update {page}", "content": base64.b64encode(text.encode()).decode(), "branch": branch}
+                if files[page][1]:
+                    body["sha"] = files[page][1]
+                gh.put(f"/repos/{site['repo']}/contents/{page}", body)
+            title = f"docs: {applied[0][1]['title']}" if len(applied) == 1 else f"docs: fix {len(applied)} out-of-date docs statements"
+            pr = gh.post(f"/repos/{site['repo']}/pulls", {"title": title[:250], "head": branch, "base": site["branch"], "body": _pr_body(applied)})
+            ref = ws_ref(ws_id)
+            for fid, _f in applied:
+                ref.collection("flags").document(fid).update({"status": "pr_open", "prUrl": pr["html_url"], "prNumber": pr["number"], "updatedAt": now_ms()})
+            results.append({"site": sid, "prUrl": pr["html_url"], "prNumber": pr["number"], "flagIds": [fid for fid, _ in applied], "skipped": [fid for fid, _ in skipped]})
+    finally:
+        if own:
+            gh.__exit__()
+    recompute_health(ws_id)
+    return results
+
+
+def open_fix_pr(w: dict, ws_id: str, flag_id: str, flag: dict) -> dict:
+    """A pull request for one flag."""
+    site = next((s for s in w.get("docsSites", []) if s["id"] == flag.get("docsSiteId")), None)
+    if not site:
+        raise HTTPException(400, "This flag's docs site was removed. Dismiss it instead.")
+    if not site.get("repo"):
+        raise HTTPException(400, "These docs are a published site, not a repo Syncline can edit. Copy the fix into your docs tool instead.")
+    res = open_prs(w, ws_id, [(flag_id, flag)])
+    pr = next((r for r in res if r.get("prUrl")), None)
+    if not pr:
+        raise HTTPException(409, "That text has already changed on the page. Dismiss this flag if it's fixed.")
+    return {"prUrl": pr["prUrl"], "prNumber": pr["prNumber"]}
+
+
+# ---------- Flags fixed by hand ----------
+
+def still_wrong(docs: "Docs", f: dict) -> bool | None:
+    """Whether a flag's wrong text is still on its page (or a page it repeats on). None when the page can't be read."""
+    if f.get("kind") == "undocumented":
+        text = docs.text(f["docsPath"]) if f["docsPath"] in docs.pages() else ""
+        first = next((ln.strip() for ln in (f.get("after") or "").splitlines() if ln.strip()), "")
+        return not (text and first and first in text)
+    before = f.get("before") or ""
+    texts = [docs.text(p) for p in [f["docsPath"]] + (f.get("alsoOn") or [])]
+    if texts[0] is None and f["docsPath"] in docs.pages():
+        return None  # couldn't read it this time: don't guess
+    return any(t and before in t for t in texts)
+
+
+def _mark_fixed(snap_ref) -> None:
+    snap_ref.update({"status": "merged", "fixedBy": "manual", "mergedAt": now_ms(), "updatedAt": now_ms()})
+
+
+def resolve_fixed(ref, docs: dict[str, "Docs"], repo_ids: list[str] | None = None) -> int:
+    """Close open flags whose wrong text is gone from the docs: someone fixed it outside Syncline."""
+    n = 0
+    for snap in ref.collection("flags").where("status", "==", "open").stream():
+        f = snap.to_dict()
+        if repo_ids is not None and f.get("repoId") not in repo_ids:
+            continue
+        d = docs.get(f.get("docsSiteId"))
+        if not d or not d.pages():
+            continue  # the site couldn't be listed this run: never read that as "fixed"
+        try:
+            if still_wrong(d, f) is False:
+                _mark_fixed(snap.reference)
+                n += 1
+        except Exception:
+            traceback.print_exc()
+    return n
+
+
+def recheck_flag(w: dict, ws_id: str, flag_id: str, flag: dict) -> dict:
+    """Look at the page again now: close the flag if the wrong text is gone."""
+    site = next((s for s in w.get("docsSites", []) if s["id"] == flag.get("docsSiteId")), None)
+    if not site:
+        raise HTTPException(400, "This flag's docs site was removed. Dismiss it instead.")
+    with Gh(w["githubInstallationId"]) as gh:
+        d = Docs(gh, site, (w.get("settings") or {}).get("ignorePaths"))
+        wrong = still_wrong(d, flag) if d.pages() else None
+    if wrong is None:
+        raise HTTPException(502, "Couldn't read that page right now. Try again in a minute.")
+    ref = ws_ref(ws_id).collection("flags").document(flag_id)
+    if not wrong:
+        _mark_fixed(ref)
+        recompute_health(ws_id)
+        return {"stillWrong": False, "status": "merged"}
+    ref.update({"recheckedAt": now_ms()})
+    return {"stillWrong": True, "status": flag.get("status")}
+
+
+def sync_workspace_prs(ws_id: str) -> int:
+    """Check this workspace's open fix PRs on GitHub now. Returns how many changed."""
+    ref = ws_ref(ws_id)
+    w = ref.get().to_dict() or {}
+    if not w.get("githubInstallationId"):
+        return 0
+    with Gh(w["githubInstallationId"]) as gh:
+        changed = sync_prs(gh, ref)
+    if changed:
+        recompute_health(ws_id)
+    return changed
+
+
+def sync_all_prs() -> int:
+    """For every workspace with fix PRs waiting: catch merges and closes (hourly, and as a backup to the webhook)."""
+    n = 0
+    for snap in db.collection("workspaces").where("planStatus", "==", "active").stream():
+        try:
+            if next(iter(snap.reference.collection("flags").where("status", "==", "pr_open").limit(1).stream()), None):
+                n += sync_workspace_prs(snap.id)
+        except Exception:
+            traceback.print_exc()
+    return n
+
+
+def sync_prs(gh: Gh, ref) -> int:
+    """Mark fix PRs merged or closed on GitHub, for setups without the webhook. Returns how many flags changed."""
+    changed = 0
+    for d in ref.collection("flags").where("status", "==", "pr_open").stream():
+        f = d.to_dict()
+        m = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)", f.get("prUrl") or "")
+        if not m:
+            continue
+        pr = gh.get(f"/repos/{m.group(1)}/pulls/{m.group(2)}")
+        if not pr or pr.get("state") != "closed":
+            continue
+        if pr.get("merged_at"):
+            d.reference.update({"status": "merged", "mergedAt": _ms(pr["merged_at"]) or now_ms(), "updatedAt": now_ms()})
+        else:
+            from google.cloud import firestore
+            d.reference.update({"status": "open", "prUrl": firestore.DELETE_FIELD, "prNumber": firestore.DELETE_FIELD, "updatedAt": now_ms()})
+        changed += 1
+    return changed
+
+
+# ---------- Warnings on code pull requests, before they merge ----------
+
+COMMENT_MARK = "<!-- syncline-docs-check -->"
+
+
+def queue_pr_review(ws_id: str, repo_id: str, repo_full: str, number: int) -> None:
+    pool.submit(_review_safely, ws_id, repo_id, repo_full, number)
+
+
+def _review_safely(ws_id: str, repo_id: str, repo_full: str, number: int) -> None:
+    try:
+        with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id):
+            review_pull_request(ws_id, repo_id, repo_full, number)
+    except Exception:
+        traceback.print_exc()
+
+
+def review_pull_request(ws_id: str, repo_id: str, repo_full: str, number: int) -> dict:
+    """Comment on an open code PR with the docs it would make wrong. Updates its one comment instead of adding more."""
+    ref = ws_ref(ws_id)
+    w = ref.get().to_dict() or {}
+    if not ai.has_key():
+        return {"skipped": "no AI key"}
+    repo = (ref.collection("repos").document(repo_id).get().to_dict() or {})
+    site = next((s for s in w.get("docsSites", []) if s["id"] == repo.get("docsSiteId")), None) or (w.get("docsSites") or [None])[0]
+    if not site:
+        return {"skipped": "no docs"}
+    review_ref = ref.collection("prReviews").document(f"{repo_id}-{number}")
+    prev = review_ref.get().to_dict() or {}
+    with Gh(w["githubInstallationId"]) as gh:
+        ignore = (w.get("settings") or {}).get("ignorePaths")
+        d = Docs(gh, site, ignore)
+        files = gh.paginate(f"/repos/{repo_full}/pulls/{number}/files", limit=300)
+        diff, patches = _diff_text(files, len(files), ignore)
+        commits = gh.paginate(f"/repos/{repo_full}/pulls/{number}/commits", limit=100)
+        messages = "\n".join(f"- {c['commit']['message'].splitlines()[0]}" for c in commits)
+        found = []
+        if diff.strip() and d.pages():
+            paths = ai.pick_pages(diff, messages, d.pages())
+            pages = {p: t for p in paths if (t := d.text(p))}
+            flags, missing = ai.find_flags(repo=repo_full, diff=diff, commit_messages=messages, pages=pages, all_pages=d.pages(),
+                                           style_rules=(w.get("settings") or {}).get("styleRules", "") if has(w, "styleRules") else "",
+                                           feedback=_feedback(ref, repo_id))
+            for f in flags:
+                t = pages.get(f.get("docsPath"))
+                if t and f.get("before") and f["before"] in t and f["before"] != f.get("after"):
+                    found.append(("wrong", f))
+            for f in missing:
+                if f.get("after", "").strip():
+                    found.append(("missing", f))
+        if not found and not prev.get("commentId"):
+            review_ref.set({"number": number, "repo": repo_full, "found": 0, "updatedAt": now_ms()})
+            return {"found": 0}
+        if found:
+            lines = [COMMENT_MARK, f"### Syncline: this PR makes {len(found)} docs {'statement' if len(found) == 1 else 'statements'} out of date", ""]
+            for kind, f in found[:15]:
+                src = d.source_url(f["docsPath"], None)
+                if kind == "wrong":
+                    lines += [f"- **{f['title']}** — [`{f['docsPath']}`]({src})", f"  ```diff\n  - {f['before']}\n  + {f['after']}\n  ```"]
+                else:
+                    lines.append(f"- **{f['title']}** — no page covers it yet; suggested for `{f['docsPath']}`")
+            lines += ["", "When this merges, Syncline flags these and can open the docs fix as a pull request."
+                      + (" (Fix PRs open automatically for this workspace.)" if (w.get("settings") or {}).get("autoPr") else "")]
+            body = "\n".join(lines)
+        else:
+            body = f"{COMMENT_MARK}\n### Syncline: docs still match\nThe latest changes in this PR don't make any docs out of date."
+        if prev.get("commentId"):
+            gh.patch(f"/repos/{repo_full}/issues/comments/{prev['commentId']}", {"body": body})
+            cid = prev["commentId"]
+        else:
+            cid = gh.post(f"/repos/{repo_full}/issues/{number}/comments", {"body": body})["id"]
+    review_ref.set({"number": number, "repo": repo_full, "commentId": cid, "found": len(found), "updatedAt": now_ms()})
+    return {"found": len(found), "commentId": cid}
+
+
+# ---------- Changelog drafts ----------
+
+def draft_changelog(w: dict, ws_id: str, repo_full: str, branch: str, days: int = 30) -> dict:
+    """Release notes for what merged since the latest GitHub release (or the last `days` days)."""
+    with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id), Gh(w["githubInstallationId"]) as gh:
+        if not ai.has_key():
+            raise HTTPException(400, "Add your Anthropic API key in Settings → AI first.")
+        rel = gh.get(f"/repos/{repo_full}/releases/latest")
+        head = gh.get(f"/repos/{repo_full}/commits/{branch}")
+        if not head:
+            raise HTTPException(400, "That repo has no commits yet.")
+        since_label = None
+        if rel and rel.get("tag_name"):
+            base, since_label = rel["tag_name"], f"since {rel['tag_name']}"
+        else:
+            since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            commits = gh.paginate(f"/repos/{repo_full}/commits", sha=branch, since=since, limit=300)
+            since_label = f"from the last {days} days"
+            if not commits:  # quiet repo: the latest commits instead
+                commits = gh.paginate(f"/repos/{repo_full}/commits", sha=branch, limit=FIRST_CHECK_COMMITS)[:FIRST_CHECK_COMMITS]
+                since_label = "from the latest commits (nothing merged in the last 30 days)"
+            if not commits:
+                return {"markdown": "", "since": since_label, "commits": 0}
+            base = commits[-1]["parents"][0]["sha"] if commits[-1].get("parents") else commits[-1]["sha"]
+        cmp = gh.get(f"/repos/{repo_full}/compare/{base}...{head['sha']}")
+        if not cmp or not cmp.get("commits"):
+            return {"markdown": "", "since": since_label, "commits": 0}
+        messages = "\n".join(f"- {c['commit']['message'].splitlines()[0]}" for c in cmp["commits"][-200:])
+        diff, _ = _diff_text(cmp.get("files", []), len(cmp.get("files", [])))
+        try:
+            md = ai.changelog(repo=repo_full, diff=diff, commit_messages=messages)
+        except ai.AiError as e:
+            raise HTTPException(400, str(e))
+    return {"markdown": md, "since": since_label, "commits": len(cmp["commits"])}
+
+
+# ---------- Coverage: which code the docs mention ----------
+
+GENERIC = {"index", "main", "utils", "util", "helpers", "helper", "types", "constants", "config", "init", "__init__", "mod", "lib", "app",
+           "common", "base", "core", "setup", "test", "tests", "models", "model", "schema", "schemas", "styles", "style", "default"}
+
+
+def coverage(w: dict, repo_full: str, branch: str, site: dict) -> dict:
+    """Per folder: how many source files the docs name, by module name (e.g. `episode`), import path
+    (`acme.adders.reverb`) or file path. A rough map of what's documented, not a guarantee."""
+    with Gh(w["githubInstallationId"]) as gh:
+        tree = (gh.get(f"/repos/{repo_full}/git/trees/{branch}", recursive=1) or {}).get("tree", [])
+        ignore = (w.get("settings") or {}).get("ignorePaths")
+        files = [f for f in source_files(tree) if not f.lower().endswith((".yaml", ".yml", ".toml")) and not ignored(f, ignore)]
+        d = Docs(gh, site, ignore)
+        pages = d.pages()[:LINK_SCAN_PAGES]
+        corpus = "\n".join((d.text(p) or "") for p in pages).lower()
+    words = set(re.findall(r"[a-z0-9_]+", corpus))
+    dirs: dict[str, list[int]] = {}
+    for path in files:
+        parts = path.split("/")
+        folder = "/".join(parts[:2]) if len(parts) > 2 else (parts[0] if len(parts) > 1 else "(root)")
+        stem = re.sub(r"\.[^.]+$", "", parts[-1]).lower()
+        names = {stem, stem.replace("-", "_")} - GENERIC
+        module = ".".join(parts[:-1] + ([stem] if stem not in ("__init__", "index", "mod") else [])).lower()
+        mentioned = (any(len(n) >= 4 and n in words for n in names)
+                     or (module.count(".") >= 1 and module in corpus)
+                     or path.lower() in corpus)
+        tot = dirs.setdefault(folder, [0, 0])
+        tot[0] += 1
+        tot[1] += int(mentioned)
+    rows = sorted(({"path": k, "files": v[0], "documented": v[1], "pct": round(100 * v[1] / v[0])} for k, v in dirs.items()), key=lambda r: -r["files"])
+    total, doc = sum(r["files"] for r in rows), sum(r["documented"] for r in rows)
+    return {"dirs": rows[:40], "files": total, "documented": doc, "pct": round(100 * doc / total) if total else 0, "pagesRead": len(pages), "computedAt": now_ms()}
+
+
+# ---------- Impact ----------
+
+def impact(ws_id: str, since_ms: int = 0) -> dict:
+    """What Syncline caught and how fast fixes landed."""
+    ref = ws_ref(ws_id)
+    flags = [d.to_dict() for d in ref.collection("flags").where("createdAt", ">=", since_ms).stream()]
+    merged = [f for f in flags if f.get("status") == "merged"]
+    to_fix = [(f.get("mergedAt") or f.get("updatedAt")) - f["createdAt"] for f in merged if f.get("createdAt")]
+    code_to_docs = [(f.get("mergedAt") or f.get("updatedAt")) - f["commitAt"] for f in merged if f.get("commitAt")]
+    hours = lambda xs: round(statistics.median(xs) / 3_600_000, 1) if xs else None  # noqa: E731
+    return {
+        "caught": len(flags),
+        "high": sum(1 for f in flags if f.get("severity") == "high"),
+        "examples": sum(1 for f in flags if f.get("kind") == "example"),
+        "undocumented": sum(1 for f in flags if f.get("kind") == "undocumented"),
+        "fixed": len(merged),
+        "dismissed": sum(1 for f in flags if f.get("status") == "dismissed"),
+        "medianHoursToFix": hours(to_fix),
+        "medianHoursCodeToDocs": hours(code_to_docs),
+        "pagesFixed": len({p for f in merged for p in [f.get("docsPath")] + (f.get("alsoOn") or [])}),
+    }
+
+
+# ---------- Digests and tickets ----------
+
+def notify(ws_id: str, flags: list[dict]) -> None:
+    w = ws_ref(ws_id).get().to_dict() or {}
+    sec = get_secrets(ws_id)
+    s = w.get("settings") or {}
+    try:
+        if has(w, "slackDigest") and sec.get("slackWebhookUrl"):
+            integrations.slack_digest(sec["slackWebhookUrl"], w.get("name", "your workspace"), flags)
+    except Exception:
+        traceback.print_exc()
+    try:
+        if has(w, "emailDigest") and s.get("digestEmails"):
+            integrations.email_digest(s["digestEmails"], w.get("name", "your workspace"), flags)
+    except Exception:
+        traceback.print_exc()
+    if has(w, "tickets") and s.get("ticketsAuto") and s.get("ticketsProvider"):
+        for f in flags:
+            if f["severity"] in ("high", "medium"):
+                try:
+                    url = create_ticket(w, sec, f)
+                    ws_ref(ws_id).collection("flags").document(f["id"]).update({"ticketUrl": url})
+                except Exception:
+                    traceback.print_exc()
+
+
+def create_ticket(w: dict, sec: dict, flag: dict) -> str:
+    title, desc = integrations.ticket_text(flag)
+    provider = (w.get("settings") or {}).get("ticketsProvider")
+    if provider == "linear" and sec.get("linear"):
+        return integrations.linear_issue(sec["linear"], title, desc)
+    if provider == "jira" and sec.get("jira"):
+        return integrations.jira_issue(sec["jira"], title, desc)
+    raise HTTPException(400, "Connect Jira or Linear in Settings.")
+
+
+# ---------- Daily schedule ----------
+
+def run_due_checks() -> int:
+    """Start the daily check for every workspace whose check hour is now, in its own time zone."""
+    started = 0
+    for snap in db.collection("workspaces").where("planStatus", "==", "active").stream():
+        w = snap.to_dict() or {}
+        if not has(w, "dailyCheck") or not w.get("githubInstallationId"):
+            continue
+        s = w.get("settings") or {}
+        try:
+            hour = datetime.now(ZoneInfo(s.get("timeZone") or "UTC")).hour
+        except Exception:
+            hour = datetime.now(timezone.utc).hour
+        last = (w.get("lastRun") or {}).get("at", 0)
+        if hour == s.get("checkHour", 7) and now_ms() - last > 50 * 60 * 1000:
+            started += queue_check(snap.id, "daily")
+    return started
+
+
+def start_scheduler() -> None:
+    """Checks at the top of every hour. Run one API process with this on, or call /cron/hourly instead."""
+    def loop():
+        last_hour = None
+        while True:
+            h = datetime.now(timezone.utc).strftime("%Y%m%d%H")
+            if h != last_hour:
+                last_hour = h
+                try:
+                    run_due_checks()
+                except Exception:
+                    traceback.print_exc()
+                try:
+                    sync_all_prs()
+                except Exception:
+                    traceback.print_exc()
+                try:
+                    from .reports import run_due_reports
+                    run_due_reports()
+                except Exception:
+                    traceback.print_exc()
+            time.sleep(30)
+    threading.Thread(target=loop, daemon=True, name="syncline-scheduler").start()

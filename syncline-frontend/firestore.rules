@@ -1,0 +1,47 @@
+rules_version = '2';
+// The browser only reads. All writes go through the Python API (Admin SDK bypasses these rules).
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isMember(wsId) {
+      return signedIn() && request.auth.uid in get(/databases/$(database)/documents/workspaces/$(wsId)).data.members;
+    }
+
+    // Enterprise enquiries and waitlist sign-ups from the website. Anyone can add one; nobody can read them
+    // from a browser (see them in the Firebase console, Firestore → leads).
+    match /leads/{id} {
+      allow read, update, delete: if false;
+      allow create: if request.resource.data.keys().hasOnly(['email', 'repos', 'docs', 'message', 'plan', 'source', 'createdAt'])
+        && request.resource.data.email is string
+        && request.resource.data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && request.resource.data.email.size() <= 200
+        && request.resource.data.get('repos', '') is string && request.resource.data.get('repos', '').size() <= 300
+        && request.resource.data.get('docs', '') is string && request.resource.data.get('docs', '').size() <= 300
+        && request.resource.data.get('message', '') is string && request.resource.data.get('message', '').size() <= 1000
+        && request.resource.data.get('plan', '') in ['', 'starter', 'team', 'business']
+        && request.resource.data.source in ['enterprise', 'waitlist']
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.createdAt > request.time - duration.value(10, 'm')
+        && request.resource.data.createdAt < request.time + duration.value(10, 'm');
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /workspaces/{wsId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.members;
+      allow write: if false;
+
+      // API keys, Slack webhook, Jira/Linear tokens: never readable from the browser.
+      match /private/{doc} {
+        allow read, write: if false;
+      }
+      match /{sub}/{docId} {
+        allow read: if sub in ['repos', 'flags', 'runs'] && isMember(wsId);
+        allow write: if false;
+      }
+    }
+  }
+}

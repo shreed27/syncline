@@ -1,0 +1,10 @@
+{
+  "name": "syncline",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "cd syncline-frontend && ./build-site.sh",
+    "deploy": "cd syncline-frontend && ./build-site.sh && firebase deploy --only hosting,firestore:rules"
+  }
+}
