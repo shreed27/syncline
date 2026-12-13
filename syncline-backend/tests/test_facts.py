@@ -93,7 +93,7 @@ def test_rule_net_catches_what_the_ai_missed(monkeypatch):
 
 def test_review_rejects_a_wrong_ai_flag(monkeypatch):
     wrong = {"kind": "statement", "docsPath": "docs/limits.md", "before": "Each API key can make 60 requests per minute.",
-             "after": "Each API key can make 100 requests per minute.", "title": "t", "reason": "r", "severity": "medium",
+             "after": "Each API key can make 60 requests per second.", "title": "t", "reason": "r", "severity": "medium",
              "codeFile": "api/limits.py", "codeQuote": "REQUESTS_PER_MINUTE = 60"}
     _stub(monkeypatch, [wrong], verdicts={0: {"verdict": "wrong", "after": "", "why": "docs already say 60"}})
     res = _run("docs-already-right")
@@ -150,3 +150,58 @@ def test_value_rule_flag_needs_the_review(monkeypatch):
     _stub(monkeypatch, [], verdicts={0: {"verdict": "correct", "after": "", "why": ""}})
     (f,) = _run("default-value")["flags"]
     assert f["source"] == "rule-value" and f["confidence"] == "high"
+
+
+def test_stray_backticks_in_a_fix_do_not_crash_grounding():
+    """A model's fix with unmatched or doubled backticks once sent grounding into endless recursion."""
+    from app import facts
+    diff = "+++ b/app/x.py\n-TIMEOUT = 30\n+TIMEOUT = 45\n"
+    for after in ["Timeout is ` 45", "Set `` `TIMEOUT` `` to 45", "`", "``", "use `TIMEOUT = 45"]:
+        facts.grounded({"before": "Timeout is 30", "after": after}, diff)
+
+
+def test_one_change_is_reported_once(monkeypatch):
+    """A "missing" item citing the same code as a fix on the same page is the same change: it is dropped."""
+    quote = "def refund_payment(self, payment_id: str, reason: str) -> dict:"
+    fix = {"kind": "statement", "docsPath": "docs/payments.md", "before": "To refund a payment, call `client.refund(payment_id)`.",
+           "after": "To refund a payment, call `client.refund_payment(payment_id, reason)`.", "title": "t", "reason": "r",
+           "severity": "high", "codeFile": "acme/client.py", "codeQuote": quote}
+    dup = {"docsPath": "docs/payments.md", "title": "New reason argument", "reason": "r", "severity": "medium",
+           "after": "Pass a `reason`.", "codeFile": "acme/client.py", "codeQuote": quote}
+    other_page = {**dup, "docsPath": "docs/new.md"}
+    _stub(monkeypatch, [fix], [dup, other_page])
+    res = _run("method-renamed")
+    assert len(res["flags"]) == 1 and [m["docsPath"] for m in res["missing"]] == ["docs/new.md"]
+    assert res["stats"]["duplicates"] == 1
+
+
+def test_a_fix_cannot_swap_in_a_value_the_code_never_had(monkeypatch):
+    """TypeScript gained maxRetries=2; the Python page's "Retries | 3" was never the code's old value: dropped."""
+    wrong = {"kind": "statement", "docsPath": "docs/configuration.md",
+             "before": "| Retries | 3 | Failed requests are retried with backoff. |",
+             "after": "| Retries | 2 | Failed requests are retried with backoff. |", "title": "t", "reason": "r",
+             "severity": "high", "codeFile": "src/client.ts", "codeQuote": "this.maxRetries = opts.maxRetries ?? 2;"}
+    _stub(monkeypatch, [wrong], verdicts={0: {"verdict": "correct", "after": "", "why": ""}})
+    res = _run("sdk-default-and-new-option")
+    assert all(f["docsPath"] != "docs/configuration.md" for f in res["flags"]) and res["stats"]["valueUnproven"] == 1
+
+
+def test_a_real_value_change_still_passes(monkeypatch):
+    ok = {"kind": "statement", "docsPath": "docs/configuration.md",
+          "before": "| Timeout | 30 seconds | Pass `timeout=` to `Client` to change it. |",
+          "after": "| Timeout | 10 seconds | Pass `timeout=` to `Client` to change it. |", "title": "t", "reason": "r",
+          "severity": "high", "codeFile": "acme/config.py", "codeQuote": "DEFAULT_TIMEOUT = 10  # seconds"}
+    _stub(monkeypatch, [ok], verdicts={0: {"verdict": "correct", "after": "", "why": ""}})
+    res = _run("default-value")
+    assert [f["after"] for f in res["flags"]] == [ok["after"]]
+
+
+def test_reworded_duplicate_of_a_fix_is_dropped(monkeypatch):
+    fix = {"kind": "statement", "docsPath": "docs/payments.md", "before": "To refund a payment, call `client.refund(payment_id)`.",
+           "after": "To refund a payment, call `client.refund_payment(payment_id, reason)`.", "title": "t", "reason": "r",
+           "severity": "high", "codeFile": "acme/client.py", "codeQuote": "return self._post(...)"}
+    dup = {"docsPath": "docs/payments.md", "title": "New refund_payment method", "reason": "r", "severity": "medium",
+           "after": "Use `client.refund_payment(...)`.", "codeFile": "acme/client.py",
+           "codeQuote": "def refund_payment(self, payment_id: str, reason: str) -> dict:"}
+    _stub(monkeypatch, [fix], [dup])
+    assert _run("method-renamed")["missing"] == []

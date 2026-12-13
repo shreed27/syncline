@@ -5,10 +5,12 @@ Each call is metered against the workspace's monthly AI cap.
 """
 import contextvars
 import json
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import anthropic
+import httpx
 
 from .settings import env
 
@@ -17,6 +19,10 @@ MODEL = env("ANTHROPIC_MODEL", "claude-opus-5-5")
 # When set, workspace keys are that gateway's keys and Claude-only request options are left out.
 BASE_URL = env("ANTHROPIC_BASE_URL") or None
 GATEWAY = bool(BASE_URL)
+# "openai" when the gateway only speaks the OpenAI chat-completions format (e.g. Groq at
+# https://api.groq.com/openai/v1). Such calls go over plain HTTP, not the Anthropic SDK.
+AI_FORMAT = (env("AI_FORMAT", "anthropic") or "anthropic").strip().lower()
+OPENAI_FORMAT = GATEWAY and AI_FORMAT == "openai"
 
 # USD per million tokens: (input, output, cache read, cache write). Used for the in-app estimate only;
 # the Anthropic Console has the real bill. Cache writes assume the 5-minute rate (1.25x input).
@@ -65,6 +71,18 @@ def client() -> anthropic.Anthropic:
 
 def check_key(key: str) -> str | None:
     """None when Anthropic accepts the key and it can use MODEL; otherwise what's wrong, in plain words."""
+    if OPENAI_FORMAT:
+        try:
+            r = httpx.get(f"{BASE_URL.rstrip('/')}/models/{MODEL}", headers={"Authorization": f"Bearer {key}"}, timeout=60)
+        except httpx.HTTPError:
+            return "Couldn't reach the AI service to check the key. Try again."
+        if r.status_code == 401:
+            return "The AI service didn't accept that key."
+        if r.status_code == 404:
+            return f"That key's account can't use {MODEL}."
+        if r.status_code >= 400:
+            return f"The AI service couldn't check the key (error {r.status_code}). Try again."
+        return None
     try:
         c = anthropic.Anthropic(api_key=key, base_url=BASE_URL, max_retries=0, timeout=60)
         if GATEWAY:
@@ -160,8 +178,82 @@ def _call_gateway(system: str, content: str, schema: dict | None, max_tokens: in
     return _json_only(text) if schema else text
 
 
+class _Usage:
+    """OpenAI-format usage, shaped like Anthropic's so metering works unchanged."""
+    def __init__(self, u: dict):
+        self.input_tokens = u.get("prompt_tokens", 0) or 0
+        self.output_tokens = u.get("completion_tokens", 0) or 0
+
+
+OPENAI_MAX_OUTPUT = int(env("AI_MAX_OUTPUT_TOKENS", "8000") or 8000)
+OPENAI_RETRIES = 6
+
+
+def _wait_seconds(r: httpx.Response, attempt: int) -> float:
+    try:
+        return min(max(float(r.headers.get("retry-after", "")), 1.0), 90.0)
+    except ValueError:
+        return min(5.0 * 2 ** attempt, 60.0)
+
+
+def _call_openai(system: str, content: str, schema: dict | None, max_tokens: int, effort: str) -> str:
+    """One chat-completions call (Groq and other OpenAI-format services). Waits out per-minute rate limits."""
+    key = _workspace_key.get()
+    if not key:
+        raise AiError("No AI key yet. Add your AI key in Settings → AI.")
+    if schema:
+        system += ("\n\nReply with only one JSON object, no prose and no code fences, matching this JSON schema:\n"
+                   + json.dumps(schema))
+    body: dict = {
+        "model": MODEL,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+        "max_completion_tokens": min(max_tokens, OPENAI_MAX_OUTPUT),
+        "temperature": 0,
+    }
+    if schema:
+        body["response_format"] = {"type": "json_object"}
+    if "gpt-oss" in MODEL:
+        # Reasoning models: reasoning tokens count toward the output budget, so keep it in step with the task.
+        body["reasoning_effort"] = {"low": "low", "medium": "medium"}.get(effort, "high")
+    url = f"{BASE_URL.rstrip('/')}/chat/completions"
+    for attempt in range(OPENAI_RETRIES + 1):
+        try:
+            r = httpx.post(url, json=body, headers={"Authorization": f"Bearer {key}"}, timeout=300.0)
+        except httpx.HTTPError:
+            if attempt < OPENAI_RETRIES:
+                time.sleep(5)
+                continue
+            raise AiError("Couldn't reach the AI service.")
+        if r.status_code == 429 and attempt < OPENAI_RETRIES:
+            time.sleep(_wait_seconds(r, attempt))
+            continue
+        if r.status_code == 400 and schema and "json" in r.text.lower() and "response_format" in body:
+            body.pop("response_format")  # the model's JSON came out malformed: retry once without strict JSON mode
+            continue
+        break
+    if r.status_code == 401:
+        raise AiError("Your AI key was rejected. Update it in Settings → AI.")
+    if r.status_code == 429:
+        raise AiError("Your AI account hit its rate limit. The next check will try again.")
+    if r.status_code == 413:
+        raise AiError("This change is too big for the AI plan's per-minute limit. Split it or raise the plan's limits.")
+    if r.status_code == 402:
+        raise AiError("Your AI account is out of credits.")
+    if r.status_code >= 400:
+        raise AiError(f"AI request failed ({r.status_code}).")
+    data = r.json()
+    _record(_Usage(data.get("usage") or {}))
+    choice = (data.get("choices") or [{}])[0]
+    if choice.get("finish_reason") == "length":
+        raise AiError("The AI response was cut off.")
+    text = (choice.get("message") or {}).get("content") or ""
+    return _json_only(text) if schema else text
+
+
 def _call(system: str, content: str, *, effort: str, schema: dict | None = None, max_tokens: int = 32000) -> str:
     _check_cap()
+    if OPENAI_FORMAT:
+        return _call_openai(system, content, schema, max_tokens, effort)
     if GATEWAY:
         try:
             return _call_gateway(system, content, schema, max_tokens)
@@ -251,6 +343,7 @@ _FLAG_RULES = """For each problem:
 
 FLAGS_SYSTEM = f"""You review documentation against code changes. You get a code change (commits and diff) from a product repository, the current text of some documentation pages, and the list of every page on the docs site.
 Report statements and code examples in the docs that this change has made wrong, and that you can prove from the diff: changed defaults, limits, renamed or removed parameters, endpoints, methods, flags or enum values, changed version requirements, changed behaviour, and code examples that would no longer work. Do not report style issues or anything you'd have to guess.
+A change only affects pages about the same product, SDK or language as the changed code. A docs site often covers several SDKs: read each page's code samples and wording to see which one it documents (e.g. `timeout=` keyword arguments and `Client(...)` are Python), and never carry a change from one SDK onto another SDK's page or a page about a different client. Put a new item on the page for the SDK it was added to.
 
 {_FLAG_RULES}
 
@@ -305,7 +398,7 @@ VERIFY_SYSTEM = """You double-check findings from another reviewer who compared 
 For each finding, decide from the diff and the page alone:
 - "correct": the quoted docs text really is wrong after this change (or the new thing really is public and undocumented), and the replacement is right: every value, name and path in it comes from the diff, and it changes only what the code requires.
 - "fix": the docs text really is wrong, but the replacement is wrong or incomplete (a missed new required argument, a wrong value, a wrong name). Give the corrected replacement in "after": it must still replace exactly the quoted text, so keep the rest of that text as it is.
-- "wrong": the docs text is still true after this change, the change is internal and users never see it, or it can't be proven from the diff.
+- "wrong": the docs text is still true after this change, the change is internal and users never see it, it can't be proven from the diff, or the page documents a different product, SDK or language than the changed file (the repository name and the page's code samples tell you which: a TypeScript SDK change does not change a Python client's documented defaults). For an undocumented item, "wrong" also covers a page that belongs to a different SDK.
 Be strict and literal. Leave "after" empty unless the verdict is "fix". Give a short reason in "why"."""
 
 VERIFY_SCHEMA = {

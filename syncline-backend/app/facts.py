@@ -257,7 +257,9 @@ def _parts(text: str) -> set[str]:
     out: set[str] = set()
     for tok in _tokens(text):
         if tok[0] == "`":
-            out |= _parts(_bare(tok))
+            inner = tok.strip("`")  # an unmatched backtick must not recurse on the same text
+            if inner and inner != text:
+                out |= _parts(inner)
             continue
         if not _technical(tok) and not re.search(r"[A-Za-z_]\w*\.\w", tok):
             continue
@@ -306,3 +308,30 @@ def value_flags(facts: list[dict], docs, limit: int = 80) -> list[dict]:
                         })
                         break
     return out
+
+
+def _removed_numbers(diff: str) -> set[str]:
+    out: set[str] = set()
+    for _path, patch in _files(diff):
+        for ln in patch:
+            if ln.startswith("-") and not ln.startswith("---"):
+                out |= set(re.findall(r"(?<![\w.])\d+(?:\.\d+)*(?![\w.]*\w)", ln[1:]))
+    return out
+
+
+def value_proven(flag: dict, diff: str) -> bool:
+    """A fix that swaps a number claims the docs' old number was the code's old value: that number must be on a
+    line the diff removed. (A new option's default is not a changed value, so it can't overwrite another setting.)"""
+    nums = lambda t: set(re.findall(r"(?<![\w.])\d+(?:\.\d+)*(?![\w.]*\w)", t or ""))  # noqa: E731
+    replaced = nums(flag.get("before")) - nums(flag.get("after"))
+    if not replaced or not (nums(flag.get("after")) - nums(flag.get("before"))):
+        return True  # no number was swapped
+    return replaced <= _removed_numbers(diff)
+
+
+def defined_name(code: str) -> str:
+    """The name a code line defines or sets: `def refund_payment(` -> refund_payment, `maxRetries?: number` -> maxRetries."""
+    m = re.search(r"\b(?:def|function|class|const|let|var|fn|func|type|interface)\s+([A-Za-z_]\w*)", code or "")
+    if not m:
+        m = re.search(r"([A-Za-z_][\w-]*)\??\s*[:=]", code or "")
+    return m.group(1) if m else ""

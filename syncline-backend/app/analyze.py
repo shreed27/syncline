@@ -64,6 +64,10 @@ def _same_line(a: dict, b: dict) -> bool:
     return a.get("docsPath") == b.get("docsPath") and bool(x) and bool(y) and (x in y or y in x)
 
 
+def _cite(f: dict) -> tuple:
+    return (f.get("docsPath"), (f.get("codeFile") or "").strip(), (f.get("codeQuote") or "").strip())
+
+
 def _confidence(f: dict) -> str:
     rule, grounded, verified = f.get("ruleConfirmed") or f.get("source") == "rule", f.get("grounded"), f.get("verified")
     if verified is False:
@@ -110,6 +114,9 @@ def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_s
         if not b.strip() or b not in text or b == f.get("after") or (f["docsPath"], b) in seen:
             stats["unproven"] += 1
             continue
+        if f.get("source") == "ai" and not facts.value_proven(f, diff):
+            stats["valueUnproven"] = stats.get("valueUnproven", 0) + 1  # its old number was never the code's value
+            continue
         seen.add((f["docsPath"], b))
         proven.append(f)
     flags = proven
@@ -124,6 +131,18 @@ def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_s
             seen.add((r["docsPath"], r["before"]))
             flags.append(r)
             stats["ruleAdded"] += 1
+
+    # One change is reported once: drop a "missing" item that cites the same code as a fix already on that page.
+    cited = {_cite(f) for f in flags if _cite(f)[2]}
+    before_n = len(missing)
+
+    def covered(m: dict) -> bool:
+        if _cite(m) in cited:
+            return True
+        name = facts.defined_name(m.get("codeQuote") or "")
+        return len(name) >= 3 and any(f.get("docsPath") == m.get("docsPath") and name in (f.get("after") or "") for f in flags)
+    missing = [m for m in missing if not covered(m)]
+    stats["duplicates"] = before_n - len(missing)
 
     for f in flags + missing:
         f["grounded"] = f.get("source") in ("rule", "rule-value") or facts.grounded(f, diff)

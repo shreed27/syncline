@@ -193,3 +193,30 @@ def test_no_key_means_no_client():
 def test_client_builds_with_a_key():
     with ai.using_key("sk-ant-test-key-for-construction-only-0000000000", None):
         assert ai.client() is not None
+
+
+def test_openai_format_path_unwraps_json_and_waits_out_rate_limits(monkeypatch):
+    """Groq-style gateways: chat-completions over HTTP, JSON pulled out of the reply, 429 retried, 401 explained."""
+    import httpx
+    from app import ai
+
+    monkeypatch.setattr(ai, "OPENAI_FORMAT", True)
+    monkeypatch.setattr(ai, "BASE_URL", "https://example.test/openai/v1")
+    monkeypatch.setattr(ai, "MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(ai.time, "sleep", lambda s: None)
+    replies = [
+        httpx.Response(429, headers={"retry-after": "2"}, json={"error": {"message": "slow down"}}),
+        httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": 'Sure: {"ok": true}'}}],
+                                  "usage": {"prompt_tokens": 10, "completion_tokens": 3}}),
+    ]
+    sent = []
+    monkeypatch.setattr(ai.httpx, "post", lambda url, **kw: (sent.append((url, kw["json"])), replies.pop(0))[1])
+    with ai.using_key("gsk_test"):
+        out = ai._call("sys", "hi", effort="low", schema={"type": "object"}, max_tokens=50000)
+    assert out == '{"ok": true}'
+    assert sent[0][0].endswith("/chat/completions") and len(sent) == 2
+    assert sent[0][1]["reasoning_effort"] == "low" and sent[0][1]["max_completion_tokens"] == ai.OPENAI_MAX_OUTPUT
+
+    monkeypatch.setattr(ai.httpx, "post", lambda url, **kw: httpx.Response(401, json={}))
+    with ai.using_key("gsk_bad"), pytest.raises(ai.AiError, match="rejected"):
+        ai._call("sys", "hi", effort="low")

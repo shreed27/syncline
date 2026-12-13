@@ -242,7 +242,9 @@ CASES = [
 +        raise HTTPException(401, "Send Authorization: Bearer <key>")
 +    return check(authorization.removeprefix("Bearer "))
 """,
-        "expect": [{"page": "docs/auth.md", "before": "X-Api-Key", "after": ["Authorization", "Bearer"]}],
+        # Two passages break: the sentence naming the header and the curl example that sends it.
+        "expect": [{"page": "docs/auth.md", "before": "header:", "after": ["Authorization", "Bearer"]},
+                   {"page": "docs/auth.md", "before": "curl https://api.acme.dev/v1/orders", "after": ["Authorization", "Bearer"]}],
         "agent": {"page": "docs/auth.md",
                   "task": "Write only the curl -H argument (including -H) that authenticates a REST request with the key k1.",
                   "must": [r"Authorization:\s*Bearer k1"]},

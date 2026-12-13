@@ -1,0 +1,685 @@
+{
+ "model": "openai/gpt-oss-120b",
+ "at": "2026-12-13T222936Z",
+ "summary": {
+  "breakages": 11,
+  "caught": 11,
+  "recall": 1.0,
+  "precision": 0.8461538461538461,
+  "extra_flags": 2,
+  "false_alarm_cases": 0,
+  "clean_cases": 6,
+  "page_pick_recall": 1.0,
+  "fix_correct": 1.0,
+  "fix_applies": 1.0,
+  "dropped_unproven": 3,
+  "rejected_by_review": 1,
+  "corrected_by_review": 0,
+  "added_by_rules": 1,
+  "high_confidence_precision": 0.9166666666666666,
+  "agent_success_before": null,
+  "agent_success_after": null,
+  "agent_tasks": 0,
+  "f1": 0.9166666666666666
+ },
+ "cases": [
+  {
+   "id": "default-value",
+   "positive": true,
+   "picked": [
+    "docs/configuration.md",
+    "docs/configuration.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/configuration.md",
+     "title": "Default timeout changed from 30 to 10 seconds, docs still say 30",
+     "reason": "The default timeout constant was changed in acme/config.py from 30 to 10 seconds, but the documentation still lists 30 seconds.",
+     "severity": "medium",
+     "before": "| Timeout | 30 seconds | Pass `timeout=` to `Client` to change it. |",
+     "after": "| Timeout | 10 seconds | Pass `timeout=` to `Client` to change it. |",
+     "codeFile": "acme/config.py",
+     "codeQuote": "DEFAULT_TIMEOUT = 10  # seconds",
+     "source": "ai",
+     "ruleConfirmed": false,
+     "valueConfirmed": true,
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/configuration.md",
+      "before": "30 seconds",
+      "after": [
+       "10"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Default timeout changed from 30 to 10 seconds, docs still say 30"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 0.0
+  },
+  {
+   "id": "method-renamed",
+   "positive": true,
+   "picked": [
+    "docs/payments.md",
+    "docs/payments.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/payments.md",
+     "title": "Method refund renamed to refund_payment and requires reason argument",
+     "reason": "client.refund was renamed to refund_payment and now requires a reason parameter (see acme/client.py diff).",
+     "severity": "high",
+     "before": "To refund a payment, call `client.refund(payment_id)`.",
+     "after": "To refund a payment, call `client.refund_payment(payment_id, reason)`.",
+     "codeFile": "acme/client.py",
+     "codeQuote": "def refund_payment(self, payment_id: str, reason: str) -> dict:",
+     "source": "ai",
+     "ruleConfirmed": true,
+     "valueConfirmed": false,
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    },
+    {
+     "docsPath": "docs/payments.md",
+     "title": "New refund_payment method requires reason argument",
+     "reason": "Method added in acme/client.py with required reason parameter (see diff).",
+     "severity": "medium",
+     "after": "To refund a payment, call `client.refund_payment(payment_id, reason)`. The `reason` must be one of `\"duplicate\"`, `\"fraudulent\"` or `\"requested_by_customer\"`.\n\n```python\nclient.refund_payment(\"pay_12345\", \"duplicate\")\n```",
+     "codeFile": "acme/client.py",
+     "codeQuote": "def refund_payment(self, payment_id: str, reason: str) -> dict:",
+     "kind": "undocumented",
+     "source": "ai",
+     "grounded": false,
+     "verified": true,
+     "confidence": "medium"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/payments.md",
+      "before": "client.refund(payment_id)",
+      "after": [
+       "refund_payment",
+       "reason"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Method refund renamed to refund_payment and requires reason argument"
+    }
+   ],
+   "page_hit": true,
+   "extra": [
+    {
+     "docsPath": "docs/payments.md",
+     "title": "New refund_payment method requires reason argument",
+     "reason": "Method added in acme/client.py with required reason parameter (see diff).",
+     "severity": "medium",
+     "after": "To refund a payment, call `client.refund_payment(payment_id, reason)`. The `reason` must be one of `\"duplicate\"`, `\"fraudulent\"` or `\"requested_by_customer\"`.\n\n```python\nclient.refund_payment(\"pay_12345\", \"duplicate\")\n```",
+     "codeFile": "acme/client.py",
+     "codeQuote": "def refund_payment(self, payment_id: str, reason: str) -> dict:",
+     "kind": "undocumented",
+     "source": "ai",
+     "grounded": false,
+     "verified": true,
+     "confidence": "medium"
+    }
+   ],
+   "seconds": 3.1
+  },
+  {
+   "id": "query-param-renamed",
+   "positive": true,
+   "picked": [
+    "docs/orders-api.md",
+    "docs/orders-api.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/orders-api.md",
+     "title": "Query parameter `limit` renamed to `page_size`",
+     "reason": "The diff in api/orders.py renames the query parameter from `limit` to `page_size`, so the documentation table still shows the old name.",
+     "severity": "high",
+     "before": "| `limit` | 20 | How many orders to return, up to 100. |",
+     "after": "| `page_size` | 20 | How many orders to return, up to 100. |",
+     "codeFile": "api/orders.py",
+     "codeQuote": "def list_orders(page_size: int = Query(20, le=100), status: str | None = None):",
+     "source": "ai",
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/orders-api.md",
+      "before": "`limit`",
+      "after": [
+       "page_size"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Query parameter `limit` renamed to `page_size`"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 8.7
+  },
+  {
+   "id": "endpoint-moved",
+   "positive": true,
+   "picked": [
+    "docs/payments.md",
+    "docs/payments.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/payments.md",
+     "title": "Endpoint for creating a charge changed to /v2/payments",
+     "reason": "api/payments.py router decorator was changed from @router.post(\"/v1/charges\") to @router.post(\"/v2/payments\"), updating the public endpoint",
+     "severity": "high",
+     "before": "Send `POST /v1/charges` with `amount` (in cents) and `currency`.",
+     "after": "Send `POST /v2/payments` with `amount` (in cents) and `currency`.",
+     "codeFile": "api/payments.py",
+     "codeQuote": "@router.post(\"/v2/payments\")",
+     "source": "ai",
+     "ruleConfirmed": true,
+     "valueConfirmed": false,
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/payments.md",
+      "before": "/v1/charges",
+      "after": [
+       "/v2/payments"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Endpoint for creating a charge changed to /v2/payments"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 22.6
+  },
+  {
+   "id": "enum-value-renamed",
+   "positive": true,
+   "picked": [
+    "docs/orders-api.md",
+    "docs/orders-api.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/orders-api.md",
+     "title": "Status enum value 'shipped' renamed to 'fulfilled', docs still list 'shipped'",
+     "reason": "api/orders.py changed STATUSES tuple to remove 'shipped' and add 'fulfilled', making the documented status list outdated.",
+     "severity": "high",
+     "before": "| `status` | (all) | One of `pending`, `paid` or `shipped`. |",
+     "after": "| `status` | (all) | One of `pending`, `paid` or `fulfilled`. |",
+     "codeFile": "api/orders.py",
+     "codeQuote": "STATUSES = (\"pending\", \"paid\", \"fulfilled\")",
+     "source": "ai",
+     "ruleConfirmed": true,
+     "valueConfirmed": false,
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/orders-api.md",
+      "before": "`shipped`",
+      "after": [
+       "fulfilled"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Status enum value 'shipped' renamed to 'fulfilled', docs still list 'shipped'"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 41.3
+  },
+  {
+   "id": "env-var-renamed",
+   "positive": true,
+   "picked": [
+    "docs/auth.md",
+    "docs/auth.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/auth.md",
+     "title": "Environment variable name changed to ACME_API_KEY",
+     "reason": "acme/client.py changed the environment variable from ACME_TOKEN to ACME_API_KEY in the Client __init__ method",
+     "severity": "high",
+     "before": "The Python client reads your secret key from the `ACME_TOKEN` environment variable.",
+     "after": "The Python client reads your secret key from the `ACME_API_KEY` environment variable.",
+     "codeFile": "acme/client.py",
+     "codeQuote": "self.api_key = api_key or os.environ[\"ACME_API_KEY\"]",
+     "source": "ai",
+     "ruleConfirmed": true,
+     "valueConfirmed": false,
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/auth.md",
+      "before": "ACME_TOKEN",
+      "after": [
+       "ACME_API_KEY"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Environment variable name changed to ACME_API_KEY"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 29.1
+  },
+  {
+   "id": "cli-flag-renamed",
+   "positive": true,
+   "picked": [
+    "docs/cli.md",
+    "docs/cli.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/cli.md",
+     "title": "CLI flag --dry-run renamed to --plan",
+     "reason": "The deploy command argument was renamed from --dry-run to --plan in cli/deploy.py (added line d.add_argument(\"--plan\", ...)).",
+     "severity": "high",
+     "before": "Add `--dry-run` to see what would change without deploying anything.",
+     "after": "Add `--plan` to see what would change without deploying anything.",
+     "codeFile": "cli/deploy.py",
+     "codeQuote": "    d.add_argument(\"--plan\", action=\"store_true\", help=\"show changes without deploying\")",
+     "source": "ai",
+     "ruleConfirmed": true,
+     "valueConfirmed": false,
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/cli.md",
+      "before": "--dry-run",
+      "after": [
+       "--plan"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "CLI flag --dry-run renamed to --plan"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 31.6
+  },
+  {
+   "id": "sdk-default-and-new-option",
+   "positive": true,
+   "picked": [
+    "docs/sdk-typescript.md",
+    "docs/configuration.md",
+    "docs/sdk-typescript.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/configuration.md",
+     "title": "Default maxRetries is now 2, docs say 3",
+     "reason": "src/client.ts added maxRetries with default 2 (this.maxRetries = opts.maxRetries ?? 2).",
+     "severity": "medium",
+     "before": "| Retries | 3 | Failed requests are retried with backoff. |",
+     "after": "| Retries | 2 | Failed requests are retried with backoff. |",
+     "codeFile": "src/client.ts",
+     "codeQuote": "this.maxRetries = opts.maxRetries ?? 2;",
+     "source": "ai",
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    },
+    {
+     "kind": "statement",
+     "docsPath": "docs/sdk-typescript.md",
+     "before": "| `region` | `\"us\"` | `\"us\"` or `\"eu\"`. |",
+     "after": "| `region` | `\"eu\"` | `\"us\"` or `\"eu\"`. |",
+     "title": "DEFAULT_REGION is now eu, docs say us",
+     "reason": "src/client.ts changed DEFAULT_REGION from us to eu.",
+     "severity": "medium",
+     "codeFile": "src/client.ts",
+     "codeQuote": "const DEFAULT_REGION: Region = \"eu\";",
+     "source": "rule-value",
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    },
+    {
+     "docsPath": "docs/configuration.md",
+     "title": "maxRetries option is not documented",
+     "reason": "src/client.ts added maxRetries?: number to ClientOptions.",
+     "severity": "medium",
+     "after": "| maxRetries | 2 | Number of times a failed request is retried. |",
+     "codeFile": "src/client.ts",
+     "codeQuote": "maxRetries?: number;",
+     "kind": "undocumented",
+     "source": "ai",
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 1,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 1,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/sdk-typescript.md",
+      "before": "`region`",
+      "after": [
+       "\"eu\""
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "DEFAULT_REGION is now eu, docs say us"
+    },
+    {
+     "expect": {
+      "page": "docs/sdk-typescript.md",
+      "undocumented": true,
+      "after": [
+       "maxRetries"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "maxRetries option is not documented"
+    }
+   ],
+   "page_hit": true,
+   "extra": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/configuration.md",
+     "title": "Default maxRetries is now 2, docs say 3",
+     "reason": "src/client.ts added maxRetries with default 2 (this.maxRetries = opts.maxRetries ?? 2).",
+     "severity": "medium",
+     "before": "| Retries | 3 | Failed requests are retried with backoff. |",
+     "after": "| Retries | 2 | Failed requests are retried with backoff. |",
+     "codeFile": "src/client.ts",
+     "codeQuote": "this.maxRetries = opts.maxRetries ?? 2;",
+     "source": "ai",
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "seconds": 88.1
+  },
+  {
+   "id": "auth-header-changed",
+   "positive": true,
+   "picked": [
+    "docs/auth.md",
+    "docs/auth.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/auth.md",
+     "title": "Header name changed from X-Api-Key to Authorization Bearer token",
+     "reason": "api/auth.py now defines api_key(authorization: str = Header(...)) and checks for Bearer prefix, removing X-Api-Key usage.",
+     "severity": "high",
+     "before": "When you call the REST API directly, send the key in the `X-Api-Key` header:",
+     "after": "When you call the REST API directly, send the key in the `Authorization` header as a Bearer token:",
+     "codeFile": "api/auth.py",
+     "codeQuote": "def api_key(authorization: str = Header(...)) -> str:",
+     "source": "ai",
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 1,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/auth.md",
+      "before": "X-Api-Key",
+      "after": [
+       "Authorization",
+       "Bearer"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Header name changed from X-Api-Key to Authorization Bearer token"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 81.0
+  },
+  {
+   "id": "python-version",
+   "positive": true,
+   "picked": [
+    "docs/install.md",
+    "docs/install.md"
+   ],
+   "flags": [
+    {
+     "kind": "statement",
+     "docsPath": "docs/install.md",
+     "title": "Minimum Python version updated to 3.10, docs still say 3.8",
+     "reason": "pyproject.toml changed requires-python from >=3.8 to >=3.10 (pyproject.toml).",
+     "severity": "high",
+     "before": "Requires Python 3.8 or later.",
+     "after": "Requires Python 3.10 or later.",
+     "codeFile": "pyproject.toml",
+     "codeQuote": "requires-python = \">=3.10\"",
+     "source": "ai",
+     "ruleConfirmed": false,
+     "valueConfirmed": true,
+     "grounded": true,
+     "verified": true,
+     "confidence": "high"
+    }
+   ],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [
+    {
+     "expect": {
+      "page": "docs/install.md",
+      "before": "3.8",
+      "after": [
+       "3.10"
+      ]
+     },
+     "caught": true,
+     "fix_ok": true,
+     "applies": true,
+     "flag": "Minimum Python version updated to 3.10, docs still say 3.8"
+    }
+   ],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 24.8
+  },
+  {
+   "id": "refactor-only",
+   "positive": false,
+   "picked": [],
+   "flags": [],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 30.3
+  },
+  {
+   "id": "tests-only",
+   "positive": false,
+   "picked": [],
+   "flags": [],
+   "dropped": 0,
+   "rejected": 1,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 25.0
+  },
+  {
+   "id": "comment-typo",
+   "positive": false,
+   "picked": [],
+   "flags": [],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 28.3
+  },
+  {
+   "id": "dependency-bump",
+   "positive": false,
+   "picked": [],
+   "flags": [],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 13.0
+  },
+  {
+   "id": "docs-already-right",
+   "positive": false,
+   "picked": [],
+   "flags": [],
+   "dropped": 1,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 26.3
+  },
+  {
+   "id": "internal-constant",
+   "positive": false,
+   "picked": [],
+   "flags": [],
+   "dropped": 0,
+   "rejected": 0,
+   "corrected": 0,
+   "rule_added": 0,
+   "hits": [],
+   "page_hit": true,
+   "extra": [],
+   "seconds": 17.1
+  }
+ ]
+}
