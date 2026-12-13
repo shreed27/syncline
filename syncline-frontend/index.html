@@ -1,6 +1,16 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script>
+    // One public address: Firebase's extra addresses (e.g. syncline.firebaseapp.com) move to syncline.web.app.
+    (function () {
+      var h = location.hostname;
+      if (/(^|\.)(web\.app|firebaseapp\.com)$/.test(h) && h !== "syncline.web.app") {
+        location.replace("https://syncline.web.app" + location.pathname + location.search + location.hash);
+      }
+    })();
+  </script>
+  <link rel="canonical" href="https://syncline.web.app/" />
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Syncline — docs that stay in sync</title>
