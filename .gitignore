@@ -25,3 +25,4 @@ firebase-sa*.json
 
 # eval answer cache (re-creatable)
 syncline-backend/evals/.cache/
+syncline-backend/evals/feedback/

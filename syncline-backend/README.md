@@ -94,3 +94,18 @@ the right page was picked, whether each fix is correct and applies cleanly in a 
 completes a task from the docs before and after Syncline's fixes. Each run is saved in `evals/results/` and appended
 to `evals/history.csv`, so a prompt or model change can be compared with the last run. Add a case to `evals/cases.py`
 for every miss or false alarm a customer reports.
+
+`--rules-only` scores the rule layer with no AI calls. `python -m evals.harvest` collects what customers did with
+flags (dismissed as wrong, fixes reworded, PRs closed) into the git-ignored `evals/feedback/`, to turn into cases.
+
+## How a check decides (app/analyze.py)
+
+1. **Facts** (`facts.py`, no AI): renames and changed values read straight from the diff.
+2. **Pages**: the AI's pick, plus every page that mentions a changed fact.
+3. **Findings**: the AI compares those pages with the change; large changes are reviewed in parts.
+4. **Safety net**: docs code still using a removed name, or stating a changed value, is flagged even if the AI missed it.
+5. **Proof**: the quoted docs text must be on the page, exactly.
+6. **Grounding**: every number, quoted value and code name a fix introduces must appear in the change.
+7. **Second review**: an independent AI pass confirms, corrects or rejects each finding.
+8. **Confidence**: high when the rules and the review agree, or the review passes and the fix is grounded. Automatic
+   PRs only include high; PR warnings leave out low.
