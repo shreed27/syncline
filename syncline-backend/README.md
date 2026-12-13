@@ -80,3 +80,17 @@ The `live` tests run on a throwaway workspace in the real Firestore project and 
 `.env` (set `SYNCLINE_TEST_INSTALLATION`, `SYNCLINE_TEST_REPO` and friends to point them elsewhere). They never write to
 GitHub, since every branch, commit, PR and comment is recorded instead of sent, and Claude is stubbed, so they cost nothing.
 The workspace is deleted afterwards.
+
+## Accuracy eval
+
+`evals/` measures how well a check finds docs that a code change made wrong, on 16 labelled cases (10 changes that
+break docs, 11 breakages in all, and 6 that break nothing):
+
+    .venv/bin/python -m evals.run            # about 52 AI calls on ANTHROPIC_MODEL
+    .venv/bin/python -m evals.run --no-agent # about 32
+
+It reports recall (breakages caught), precision (flags that were right), false alarms on harmless changes, whether
+the right page was picked, whether each fix is correct and applies cleanly in a PR, and how often a coding agent
+completes a task from the docs before and after Syncline's fixes. Each run is saved in `evals/results/` and appended
+to `evals/history.csv`, so a prompt or model change can be compared with the last run. Add a case to `evals/cases.py`
+for every miss or false alarm a customer reports.

@@ -22,3 +22,6 @@ dist-single/
 *.key
 service-account*.json
 firebase-sa*.json
+
+# eval answer cache (re-creatable)
+syncline-backend/evals/.cache/
