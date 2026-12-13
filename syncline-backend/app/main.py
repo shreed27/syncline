@@ -681,7 +681,7 @@ def save_settings(body: dict = Body(...), user: User = Depends(current_user)):
     if "anthropicKey" in body:
         key = str(body["anthropicKey"] or "").strip()
         if key:
-            if not key.startswith("sk-ant-") or len(key) < 40:
+            if not ai.GATEWAY and (not key.startswith("sk-ant-") or len(key) < 40):
                 raise HTTPException(400, "An Anthropic API key starts with sk-ant-. Create one at console.anthropic.com → API keys.")
             problem = ai.check_key(key)
             if problem:

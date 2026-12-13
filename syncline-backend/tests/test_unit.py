@@ -170,8 +170,14 @@ class Usage:
     cache_creation_input_tokens = 0
 
 
-def test_cost_estimate():
+def test_cost_estimate(monkeypatch):
+    monkeypatch.setattr(ai, "MODEL", "claude-opus-5-5")
+    monkeypatch.setattr(ai, "GATEWAY", False)
     assert ai.cost_usd(Usage()) == pytest.approx(4.0 + 2.0)
+
+
+def test_gateway_json_is_unwrapped():
+    assert ai._json_only('Here you go:\n```json\n{"paths": ["a.md"]}\n```') == '{"paths": ["a.md"]}'
 
 
 def test_no_key_means_no_client():

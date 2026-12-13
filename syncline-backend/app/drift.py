@@ -451,7 +451,11 @@ def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
                                evidence=_evidence(f, repo["fullName"], got["head"], patches=got["patches"]))
             if saved:
                 new.append(saved)
+        # One change is reported once: skip a "missing" item that cites the same code as a fix already on that page.
+        fixed = {(f.get("docsPath"), (f.get("codeFile") or "").strip(), (f.get("codeQuote") or "").strip()) for f in flags}
         for f in missing:
+            if (f.get("docsPath"), (f.get("codeFile") or "").strip(), (f.get("codeQuote") or "").strip()) in fixed and (f.get("codeQuote") or "").strip():
+                continue
             saved = _save_flag(ctx, f, kind="undocumented", sha=got["head"], commit_at=got["headAt"],
                                evidence=_evidence(f, repo["fullName"], got["head"], patches=got["patches"]))
             if saved:

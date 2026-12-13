@@ -13,6 +13,10 @@ import anthropic
 from .settings import env
 
 MODEL = env("ANTHROPIC_MODEL", "claude-opus-5-5")
+# Optional AI gateway that speaks the Anthropic Messages format (e.g. https://api.bazaarlink.ai).
+# When set, workspace keys are that gateway's keys and Claude-only request options are left out.
+BASE_URL = env("ANTHROPIC_BASE_URL") or None
+GATEWAY = bool(BASE_URL)
 
 # USD per million tokens: (input, output, cache read, cache write). Used for the in-app estimate only;
 # the Anthropic Console has the real bill. Cache writes assume the 5-minute rate (1.25x input).
@@ -53,14 +57,18 @@ def client() -> anthropic.Anthropic:
     if not key:
         raise AiError("No AI key yet. Add your Anthropic API key in Settings → AI.")
     if key not in _clients:
-        _clients[key] = anthropic.Anthropic(api_key=key)
+        _clients[key] = anthropic.Anthropic(api_key=key, base_url=BASE_URL)
     return _clients[key]
 
 
 def check_key(key: str) -> str | None:
     """None when Anthropic accepts the key and it can use MODEL; otherwise what's wrong, in plain words."""
     try:
-        anthropic.Anthropic(api_key=key, max_retries=0, timeout=20).models.retrieve(MODEL)
+        c = anthropic.Anthropic(api_key=key, base_url=BASE_URL, max_retries=0, timeout=60)
+        if GATEWAY:
+            c.messages.create(model=MODEL, max_tokens=1, messages=[{"role": "user", "content": "ok"}])
+        else:
+            c.models.retrieve(MODEL)
     except anthropic.AuthenticationError:
         return "Anthropic didn't accept that key. Copy it again from platform.claude.com → API keys."
     except anthropic.PermissionDeniedError:
@@ -70,6 +78,8 @@ def check_key(key: str) -> str | None:
     except anthropic.APIConnectionError:
         return "Couldn't reach Anthropic to check the key. Try again."
     except anthropic.APIStatusError as e:
+        if e.status_code == 402:
+            return "That key's account is out of credits."
         return f"Anthropic couldn't check the key (error {e.status_code}). Try again."
     return None
 
@@ -81,7 +91,7 @@ def month_key() -> str:
 
 
 def cost_usd(usage) -> float:
-    p_in, p_out, p_read, p_write = PRICES.get(MODEL, PRICES["claude-opus-5-5"])
+    p_in, p_out, p_read, p_write = PRICES.get(MODEL, (0.0, 0.0, 0.0, 0.0) if GATEWAY else PRICES["claude-opus-5-5"])
     get = lambda n: getattr(usage, n, 0) or 0  # noqa: E731
     return (get("input_tokens") * p_in + get("output_tokens") * p_out
             + get("cache_read_input_tokens") * p_read + get("cache_creation_input_tokens") * p_write) / 1_000_000
@@ -124,8 +134,45 @@ def _record(usage) -> None:
         pass  # metering must never break a check
 
 
+def _json_only(text: str) -> str:
+    """Gateway models may wrap JSON in prose or code fences: keep just the object."""
+    a, b = text.find("{"), text.rfind("}")
+    return text[a:b + 1] if a != -1 and b > a else text
+
+
+def _call_gateway(system: str, content: str, schema: dict | None, max_tokens: int) -> str:
+    if schema:
+        system += ("\n\nReply with only one JSON object, no prose and no code fences, matching this JSON schema:\n"
+                   + json.dumps(schema))
+    with client().messages.stream(
+        model=MODEL,
+        max_tokens=min(max_tokens, 16000),
+        system=system,
+        messages=[{"role": "user", "content": content}],
+    ) as stream:
+        resp = stream.get_final_message()
+    _record(resp.usage)
+    if resp.stop_reason == "max_tokens":
+        raise AiError("The AI response was cut off.")
+    text = "".join(b.text for b in resp.content if b.type == "text")
+    return _json_only(text) if schema else text
+
+
 def _call(system: str, content: str, *, effort: str, schema: dict | None = None, max_tokens: int = 32000) -> str:
     _check_cap()
+    if GATEWAY:
+        try:
+            return _call_gateway(system, content, schema, max_tokens)
+        except anthropic.AuthenticationError:
+            raise AiError("Your AI key was rejected. Update it in Settings → AI.")
+        except anthropic.RateLimitError:
+            raise AiError("Your AI account hit its rate limit. The next check will try again.")
+        except anthropic.APIStatusError as e:
+            if e.status_code == 402:
+                raise AiError("Your AI account is out of credits.")
+            raise AiError(f"AI request failed ({e.status_code}).")
+        except anthropic.APIConnectionError:
+            raise AiError("Couldn't reach the AI service.")
     output_config: dict = {"effort": effort}
     if schema:
         output_config["format"] = {"type": "json_schema", "schema": schema}
@@ -199,7 +246,7 @@ Report statements and code examples in the docs that this change has made wrong,
 
 {_FLAG_RULES}
 
-Separately, under "missing", list public, user-facing additions in this change that no docs page covers at all: a new endpoint, option, parameter, CLI flag, config key or public function. Skip internal code, tests and refactors. For each:
+Separately, under "missing", list public, user-facing additions in this change that no docs page covers at all: a new endpoint, option, parameter, CLI flag, config key or public function. Skip internal code, tests and refactors, and skip anything a finding above already fixes: one change is reported once. For each:
 - title: e.g. "New retry_limit option isn't documented".
 - reason: where it was added in the diff.
 - docsPath: the existing page it belongs on (from the page list), or a new path next to similar pages ending in .md.
