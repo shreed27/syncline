@@ -433,6 +433,22 @@ def _save_flag(ctx: dict, f: dict, *, kind: str, sha: str, commit_at: int | None
     return {**flag, "id": doc.id}
 
 
+PAGE_HEADS_MAX_PAGES = 80
+
+
+def _page_heads(d: "Docs") -> dict[str, str]:
+    """The first few lines of each page (as one line), so the page picker knows what each page covers.
+    Skipped on large sites, where reading every page would cost too many requests."""
+    pages = d.pages()
+    if len(pages) > PAGE_HEADS_MAX_PAGES:
+        return {}
+    out = {}
+    for p in pages:
+        t = d.text(p) or ""
+        out[p] = " ".join(ln.strip() for ln in t.splitlines() if ln.strip())[:240]
+    return out
+
+
 def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
     repo, d = ctx["repo"], ctx["docs"]
     got = _diff_for(gh, repo["fullName"], repo.get("defaultBranch", "main"), repo.get("lastCheckedSha"), 14, ctx.get("ignore"))
@@ -441,7 +457,7 @@ def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
     new: list[dict] = []
     if got["diff"].strip():
         pages_all = d.pages()
-        paths = ai.pick_pages(got["diff"], got["messages"], pages_all)
+        paths = ai.pick_pages(got["diff"], got["messages"], pages_all, repo=repo["fullName"], heads=_page_heads(d))
         pages = {p: t for p in paths if (t := d.text(p))}
         flags, missing = ai.find_flags(repo=repo["fullName"], diff=got["diff"], commit_messages=got["messages"], pages=pages,
                                        all_pages=pages_all, style_rules=ctx["style"], api_spec=ctx["api_spec"],
@@ -735,7 +751,7 @@ def review_pull_request(ws_id: str, repo_id: str, repo_full: str, number: int) -
         messages = "\n".join(f"- {c['commit']['message'].splitlines()[0]}" for c in commits)
         found = []
         if diff.strip() and d.pages():
-            paths = ai.pick_pages(diff, messages, d.pages())
+            paths = ai.pick_pages(diff, messages, d.pages(), repo=repo_full, heads=_page_heads(d))
             pages = {p: t for p in paths if (t := d.text(p))}
             flags, missing = ai.find_flags(repo=repo_full, diff=diff, commit_messages=messages, pages=pages, all_pages=d.pages(),
                                            style_rules=(w.get("settings") or {}).get("styleRules", "") if has(w, "styleRules") else "",

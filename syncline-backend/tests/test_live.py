@@ -177,7 +177,7 @@ def test_ignored_pages_are_never_read(api, docs_pages, with_key, ws, monkeypatch
     api("saveSettings", ignorePaths=[folder + "/**"])
     seen = {}
 
-    def pick(diff, msgs, pages):
+    def pick(diff, msgs, pages, **_k):
         seen["pages"] = pages
         return []
     monkeypatch.setattr(ai, "pick_pages", pick)

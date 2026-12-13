@@ -188,3 +188,8 @@ def test_no_key_means_no_client():
     with ai.using_key("sk-ant-test"):
         assert ai.has_key()
     assert not ai.has_key()
+
+
+def test_client_builds_with_a_key():
+    with ai.using_key("sk-ant-test-key-for-construction-only-0000000000", None):
+        assert ai.client() is not None

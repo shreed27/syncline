@@ -57,7 +57,9 @@ def client() -> anthropic.Anthropic:
     if not key:
         raise AiError("No AI key yet. Add your Anthropic API key in Settings → AI.")
     if key not in _clients:
-        _clients[key] = anthropic.Anthropic(api_key=key, base_url=BASE_URL)
+        # A stalled provider must not freeze a check: give up when no data arrives for 5 minutes (streams send
+        # data continuously, so long answers are unaffected), and the next check tries again.
+        _clients[key] = anthropic.Anthropic(api_key=key, base_url=BASE_URL, timeout=300.0, max_retries=2)
     return _clients[key]
 
 
@@ -221,8 +223,13 @@ PICK_SCHEMA = {
 }
 
 
-def pick_pages(diff: str, commit_messages: str, page_paths: list[str]) -> list[str]:
-    content = f"<commits>\n{commit_messages}\n</commits>\n\n<diff>\n{diff}\n</diff>\n\n<docs_pages>\n" + "\n".join(page_paths) + "\n</docs_pages>"
+def pick_pages(diff: str, commit_messages: str, page_paths: list[str], *, repo: str = "", heads: dict[str, str] | None = None) -> list[str]:
+    """`heads`: the opening lines of each page, when the site is small enough to read them all. Without them the model
+    only has file names, and a change to e.g. `limits.py` in a CLI repo gets matched to an API page called limits.md."""
+    heads = heads or {}
+    listing = "\n".join(f"{p}\n  {heads[p]}" if heads.get(p) else p for p in page_paths)
+    content = (f"<repo>{repo}</repo>\n\n" if repo else "") + \
+        f"<commits>\n{commit_messages}\n</commits>\n\n<diff>\n{diff}\n</diff>\n\n<docs_pages>\n{listing}\n</docs_pages>"
     data = json.loads(_call(PICK_SYSTEM, content, effort="medium", schema=PICK_SCHEMA, max_tokens=16000))
     known = set(page_paths)
     return [p for p in data.get("paths", []) if p in known][:10]
