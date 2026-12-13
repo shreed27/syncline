@@ -223,12 +223,13 @@ PICK_SCHEMA = {
 }
 
 
-def pick_pages(diff: str, commit_messages: str, page_paths: list[str], *, repo: str = "", heads: dict[str, str] | None = None) -> list[str]:
+def pick_pages(diff: str, commit_messages: str, page_paths: list[str], *, repo: str = "", heads: dict[str, str] | None = None,
+               facts: str = "") -> list[str]:
     """`heads`: the opening lines of each page, when the site is small enough to read them all. Without them the model
     only has file names, and a change to e.g. `limits.py` in a CLI repo gets matched to an API page called limits.md."""
     heads = heads or {}
     listing = "\n".join(f"{p}\n  {heads[p]}" if heads.get(p) else p for p in page_paths)
-    content = (f"<repo>{repo}</repo>\n\n" if repo else "") + \
+    content = (f"<repo>{repo}</repo>\n\n" if repo else "") + (f"<detected_changes>\n{facts}\n</detected_changes>\n\n" if facts else "") + \
         f"<commits>\n{commit_messages}\n</commits>\n\n<diff>\n{diff}\n</diff>\n\n<docs_pages>\n{listing}\n</docs_pages>"
     data = json.loads(_call(PICK_SYSTEM, content, effort="medium", schema=PICK_SCHEMA, max_tokens=16000))
     known = set(page_paths)
@@ -300,6 +301,38 @@ FLAGS_SCHEMA = {
 }
 
 
+VERIFY_SYSTEM = """You double-check findings from another reviewer who compared documentation with a code change. Each finding says a passage of a docs page is now wrong ("before") and proposes a replacement ("after"), or that something new in the change is undocumented.
+For each finding, decide from the diff and the page alone:
+- "correct": the quoted docs text really is wrong after this change (or the new thing really is public and undocumented), and the replacement is right: every value, name and path in it comes from the diff, and it changes only what the code requires.
+- "fix": the docs text really is wrong, but the replacement is wrong or incomplete (a missed new required argument, a wrong value, a wrong name). Give the corrected replacement in "after": it must still replace exactly the quoted text, so keep the rest of that text as it is.
+- "wrong": the docs text is still true after this change, the change is internal and users never see it, or it can't be proven from the diff.
+Be strict and literal. Leave "after" empty unless the verdict is "fix". Give a short reason in "why"."""
+
+VERIFY_SCHEMA = {
+    "type": "object",
+    "properties": {"verdicts": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"id": {"type": "integer"}, "verdict": {"type": "string", "enum": ["correct", "fix", "wrong"]},
+                       "after": {"type": "string"}, "why": {"type": "string"}},
+        "required": ["id", "verdict", "after", "why"], "additionalProperties": False}}},
+    "required": ["verdicts"],
+    "additionalProperties": False,
+}
+
+
+def verify_flags(*, repo: str, diff: str, findings: list[dict], pages: dict[str, str]) -> dict[int, dict]:
+    """{finding index: {verdict, after, why}} from an independent second review of every finding."""
+    parts = [f"<repository>{repo}</repository>", f"<diff>\n{diff}\n</diff>"]
+    for path, text in pages.items():
+        parts.append(f'<page path="{path}">\n{text[:20000]}\n</page>')
+    for i, f in enumerate(findings):
+        kind = "undocumented" if f.get("kind") == "undocumented" else "wrong text"
+        parts.append(f'<finding id="{i}" kind="{kind}" page="{f.get("docsPath")}">\n<before>{f.get("before") or ""}</before>\n'
+                     f'<after>{f.get("after") or ""}</after>\n<reason>{f.get("reason") or ""}</reason>\n</finding>')
+    data = json.loads(_call(VERIFY_SYSTEM, "\n\n".join(parts), effort="high", schema=VERIFY_SCHEMA))
+    return {v["id"]: v for v in data.get("verdicts", []) if isinstance(v.get("id"), int)}
+
+
 def _extras(style_rules: str, api_spec: str, feedback: list[str]) -> list[str]:
     parts = []
     if api_spec:
@@ -313,9 +346,12 @@ def _extras(style_rules: str, api_spec: str, feedback: list[str]) -> list[str]:
 
 
 def find_flags(*, repo: str, diff: str, commit_messages: str, pages: dict[str, str], all_pages: list[str] | None = None,
-               style_rules: str = "", api_spec: str = "", feedback: list[str] | None = None) -> tuple[list[dict], list[dict]]:
+               style_rules: str = "", api_spec: str = "", feedback: list[str] | None = None, facts: str = "") -> tuple[list[dict], list[dict]]:
     """(wrong statements and examples, undocumented additions) for one code change."""
     parts = [f"<repository>{repo}</repository>", f"<commits>\n{commit_messages}\n</commits>", f"<diff>\n{diff}\n</diff>"]
+    if facts:
+        parts.append("<detected_changes>\nRenames and changed values found mechanically in the diff. Check every page that "
+                     "mentions one; the list can be incomplete and a value can be internal.\n" + facts + "\n</detected_changes>")
     parts += _extras(style_rules, api_spec, feedback or [])
     if all_pages:
         parts.append("<all_docs_pages>\n" + "\n".join(all_pages[:400]) + "\n</all_docs_pages>")

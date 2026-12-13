@@ -1,0 +1,3 @@
+at,model,cases,breakages,caught,recall,precision,f1,false_alarm_cases,page_pick_recall,fix_correct,fix_applies,agent_before,agent_after,hc_precision
+2026-12-13T220551Z,rules-only,16,11,5,0.45454545454545453,1.0,0.625,0,1.0,0.8,1.0,,,1.0
+2026-12-13T220614Z,rules-only,16,11,8,0.7272727272727273,1.0,0.842,0,1.0,0.875,1.0,,,1.0

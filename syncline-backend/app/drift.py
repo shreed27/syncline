@@ -13,7 +13,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from . import ai, integrations, webdocs
+from . import ai
+from . import facts, integrations, webdocs
+from .analyze import analyze
 from .core import get_secrets, has, now_ms, plan_limits, recompute_health, ws_ref
 from .firebase import db
 from .github import Gh
@@ -360,9 +362,10 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
                     errors.append(f"{repo['fullName']}: {type(e).__name__}")
                 run_ref.update({"reposChecked": checked, "flagsFound": len(found)})
 
-            if found and s.get("autoPr") and has(w, "fixPrs"):
+            sure = [f for f in found if f.get("confidence") == "high"]  # automatic PRs only for what every check agreed on
+            if sure and s.get("autoPr") and has(w, "fixPrs"):
                 try:
-                    open_prs(w, ws_id, [(f["id"], f) for f in found], gh=gh)
+                    open_prs(w, ws_id, [(f["id"], f) for f in sure], gh=gh)
                 except Exception:
                     traceback.print_exc()
     except Exception as e:
@@ -416,7 +419,13 @@ def _save_flag(ctx: dict, f: dict, *, kind: str, sha: str, commit_at: int | None
         "title": (f.get("title") or "")[:200], "reason": (f.get("reason") or "")[:1000], "severity": f.get("severity") or "low",
         "before": before, "after": after, "status": "open", "createdAt": now_ms(), "updatedAt": now_ms(),
         "docsSourceUrl": d.source_url(page, line), **evidence,
+        # How sure Syncline is, and why: the rules agreed, the fix only uses values from the change, a second review passed.
+        "confidence": f.get("confidence") or "medium", "source": f.get("source") or "ai",
+        "checks": {"rule": bool(f.get("ruleConfirmed") or f.get("source") == "rule"), "grounded": f.get("grounded"),
+                   "verified": f.get("verified")},
     }
+    if f.get("reviewNote"):
+        flag["reviewNote"] = f["reviewNote"]
     if commit_at:
         flag["commitAt"] = commit_at
     url = d.public_url(page)
@@ -456,12 +465,9 @@ def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
         return []
     new: list[dict] = []
     if got["diff"].strip():
-        pages_all = d.pages()
-        paths = ai.pick_pages(got["diff"], got["messages"], pages_all, repo=repo["fullName"], heads=_page_heads(d))
-        pages = {p: t for p in paths if (t := d.text(p))}
-        flags, missing = ai.find_flags(repo=repo["fullName"], diff=got["diff"], commit_messages=got["messages"], pages=pages,
-                                       all_pages=pages_all, style_rules=ctx["style"], api_spec=ctx["api_spec"],
-                                       feedback=_feedback(ctx["ref"], ctx["repo_id"]))
+        res = analyze(repo=repo["fullName"], diff=got["diff"], messages=got["messages"], docs=d, style=ctx["style"],
+                      api_spec=ctx["api_spec"], feedback=_feedback(ctx["ref"], ctx["repo_id"]))
+        flags, missing = res["flags"], res["missing"]
         for f in flags:
             saved = _save_flag(ctx, f, kind=f.get("kind") or "statement", sha=got["head"], commit_at=got["headAt"],
                                evidence=_evidence(f, repo["fullName"], got["head"], patches=got["patches"]))
@@ -509,6 +515,8 @@ def _audit_repo(gh: Gh, ctx: dict) -> list[dict]:
             for f in ai.audit_page(repo=repo["fullName"], page_path=page, page_text=text, code=code,
                                    style_rules=ctx["style"], api_spec=ctx["api_spec"], feedback=feedback):
                 f["docsPath"] = page
+                f["grounded"] = facts.grounded(f, "\n".join(code.values()))
+                f["confidence"] = "medium" if f["grounded"] else "low"
                 saved = _save_flag(ctx, f, kind=f.get("kind") or "statement", sha=sha, commit_at=None,
                                    evidence=_evidence(f, repo["fullName"], sha, code=code))
                 if saved:
@@ -751,17 +759,15 @@ def review_pull_request(ws_id: str, repo_id: str, repo_full: str, number: int) -
         messages = "\n".join(f"- {c['commit']['message'].splitlines()[0]}" for c in commits)
         found = []
         if diff.strip() and d.pages():
-            paths = ai.pick_pages(diff, messages, d.pages(), repo=repo_full, heads=_page_heads(d))
-            pages = {p: t for p in paths if (t := d.text(p))}
-            flags, missing = ai.find_flags(repo=repo_full, diff=diff, commit_messages=messages, pages=pages, all_pages=d.pages(),
-                                           style_rules=(w.get("settings") or {}).get("styleRules", "") if has(w, "styleRules") else "",
-                                           feedback=_feedback(ref, repo_id))
-            for f in flags:
-                t = pages.get(f.get("docsPath"))
-                if t and f.get("before") and f["before"] in t and f["before"] != f.get("after"):
+            res = analyze(repo=repo_full, diff=diff, messages=messages, docs=d,
+                          style=(w.get("settings") or {}).get("styleRules", "") if has(w, "styleRules") else "",
+                          feedback=_feedback(ref, repo_id))
+            # A warning on someone's PR must be right: leave out what the second review rejected or couldn't back.
+            for f in res["flags"]:
+                if f["confidence"] != "low":
                     found.append(("wrong", f))
-            for f in missing:
-                if f.get("after", "").strip():
+            for f in res["missing"]:
+                if f.get("after", "").strip() and f["confidence"] != "low":
                     found.append(("missing", f))
         if not found and not prev.get("commentId"):
             review_ref.set({"number": number, "repo": repo_full, "found": 0, "updatedAt": now_ms()})
