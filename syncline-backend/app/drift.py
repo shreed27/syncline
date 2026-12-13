@@ -716,7 +716,8 @@ def sync_prs(gh: Gh, ref) -> int:
             d.reference.update({"status": "merged", "mergedAt": _ms(pr["merged_at"]) or now_ms(), "updatedAt": now_ms()})
         else:
             from google.cloud import firestore
-            d.reference.update({"status": "open", "prUrl": firestore.DELETE_FIELD, "prNumber": firestore.DELETE_FIELD, "updatedAt": now_ms()})
+            d.reference.update({"status": "open", "prUrl": firestore.DELETE_FIELD, "prNumber": firestore.DELETE_FIELD, "updatedAt": now_ms(),
+                                "prClosedCount": firestore.Increment(1)})
         changed += 1
     return changed
 
@@ -868,23 +869,49 @@ def coverage(w: dict, repo_full: str, branch: str, site: dict) -> dict:
 # ---------- Impact ----------
 
 def impact(ws_id: str, since_ms: int = 0) -> dict:
-    """What Syncline caught and how fast fixes landed."""
+    """What Syncline caught, how fast fixes landed, how much of it customers accepted, and how up to date the docs are."""
     ref = ws_ref(ws_id)
     flags = [d.to_dict() for d in ref.collection("flags").where("createdAt", ">=", since_ms).stream()]
     merged = [f for f in flags if f.get("status") == "merged"]
+    pr_merged = [f for f in merged if f.get("fixedBy") != "manual"]
     to_fix = [(f.get("mergedAt") or f.get("updatedAt")) - f["createdAt"] for f in merged if f.get("createdAt")]
     code_to_docs = [(f.get("mergedAt") or f.get("updatedAt")) - f["commitAt"] for f in merged if f.get("commitAt")]
     hours = lambda xs: round(statistics.median(xs) / 3_600_000, 1) if xs else None  # noqa: E731
+    ratio = lambda a, b: round(a / b, 3) if b else None  # noqa: E731
+    dismissed = [f for f in flags if f.get("status") == "dismissed"]
+    closed_unmerged = sum(int(f.get("prClosedCount") or 0) for f in flags)
+    high = [f for f in flags if f.get("confidence") == "high"]
+    high_decided = [f for f in high if f.get("status") in ("merged", "dismissed")]
+    now = now_ms()
+    open_now = [d.to_dict() for d in ref.collection("flags").where("status", "in", ["open", "pr_open"]).stream()]
+    stale_days = [(now - (f.get("commitAt") or f.get("createdAt") or now)) / 86_400_000 for f in open_now]
+    w = ref.get().to_dict() or {}
+    pages_checked = (w.get("health") or {}).get("pagesChecked") or 0
+    stale_pages = {f.get("docsPath") for f in open_now} | {p for f in open_now for p in (f.get("alsoOn") or [])}
     return {
         "caught": len(flags),
         "high": sum(1 for f in flags if f.get("severity") == "high"),
         "examples": sum(1 for f in flags if f.get("kind") == "example"),
         "undocumented": sum(1 for f in flags if f.get("kind") == "undocumented"),
         "fixed": len(merged),
-        "dismissed": sum(1 for f in flags if f.get("status") == "dismissed"),
+        "dismissed": len(dismissed),
         "medianHoursToFix": hours(to_fix),
         "medianHoursCodeToDocs": hours(code_to_docs),
         "pagesFixed": len({p for f in merged for p in [f.get("docsPath")] + (f.get("alsoOn") or [])}),
+        # Accuracy as customers judge it.
+        "acceptance": ratio(len(pr_merged), len(pr_merged) + closed_unmerged),  # fix PRs merged / PRs decided
+        "wrongFlagRate": ratio(sum(1 for f in dismissed if f.get("dismissReason") == "not_wrong"), len(flags)),
+        "dismissReasons": {r: sum(1 for f in dismissed if (f.get("dismissReason") or "other") == r)
+                           for r in ("not_wrong", "intentional", "internal", "other")},
+        "editedBeforeMerge": ratio(sum(1 for f in pr_merged if f.get("editedBy")), len(pr_merged)),
+        "highConfidenceShare": ratio(len(high), len(flags)),
+        "highConfidenceAccepted": ratio(sum(1 for f in high_decided if f.get("status") == "merged"), len(high_decided)),
+        # How up to date the docs are right now.
+        "openNow": len(open_now),
+        "staleDaysTotal": round(sum(stale_days), 1),
+        "oldestOpenDays": round(max(stale_days), 1) if stale_days else 0,
+        "pagesChecked": pages_checked,
+        "freshness": ratio(max(0, pages_checked - len(stale_pages)), pages_checked),
     }
 
 

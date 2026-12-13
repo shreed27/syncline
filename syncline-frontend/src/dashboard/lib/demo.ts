@@ -63,6 +63,11 @@ function historyFlags(): WithId<Flag>[] {
       status: dismissed ? "dismissed" : "merged",
       ...(dismissed ? {} : { prNumber: 240 + i, prUrl: `https://github.com/acme-pay/docs/pull/${240 + i}` }),
       createdAt: created, updatedAt: Math.min(now - H, created + fixAfter),
+      confidence: i % 6 === 5 ? "medium" : "high", source: i % 3 === 0 ? "rule" : "ai",
+      checks: { rule: i % 3 !== 1, grounded: true, verified: i % 6 !== 5 },
+      ...(dismissed ? { dismissReason: i % 18 === 4 ? "not_wrong" : "intentional" } : {}),
+      ...(!dismissed && i % 7 === 2 ? { editedBy: "Priya" } : {}),
+      ...(!dismissed && i % 15 === 7 ? { prClosedCount: 1 } : {}),
     });
   }
   return out;
@@ -70,7 +75,12 @@ function historyFlags(): WithId<Flag>[] {
 
 function seedFlags(): WithId<Flag>[] {
   const base = { docsSiteId: "site-1", docsRepo: "acme-pay/docs", commitSha: "9f2c1ab", updatedAt: now };
-  const f = (id: string, x: Partial<Flag>): WithId<Flag> => ({ id, ...base, status: "open", createdAt: now - 3 * H, ...x }) as WithId<Flag>;
+  const f = (id: string, x: Partial<Flag>): WithId<Flag> => ({
+    id, ...base, status: "open", createdAt: now - 3 * H,
+    confidence: x.severity === "low" ? "medium" : "high", source: "ai",
+    checks: { rule: x.severity === "high", grounded: true, verified: x.severity !== "low" },
+    ...x,
+  }) as WithId<Flag>;
   return [
     f("f1", {
       repoId: "101", repo: "acme-pay/payments-api", docsPath: "docs/api/checkout.mdx", docsUrl: "https://docs.acmepay.dev/api/checkout",
@@ -376,6 +386,7 @@ export function demoApi(auth?: Api): Api {
         case "impact": {
           const nums = (since: number) => {
             const fs = flags.filter((f) => f.createdAt >= since);
+            const open = flags.filter((f) => f.status === "open" || f.status === "pr_open");
             const merged = fs.filter((f) => f.status === "merged");
             const med = (xs: number[]) => (xs.length ? xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)] / H : null);
             return {
@@ -383,6 +394,14 @@ export function demoApi(auth?: Api): Api {
               undocumented: fs.filter((f) => f.kind === "undocumented").length, fixed: merged.length, dismissed: fs.filter((f) => f.status === "dismissed").length,
               medianHoursToFix: med(merged.map((f) => f.updatedAt - f.createdAt)), medianHoursCodeToDocs: med(merged.map((f) => f.updatedAt - f.createdAt + 3 * H)),
               pagesFixed: new Set(merged.map((f) => f.docsPath)).size,
+              acceptance: merged.length ? merged.length / (merged.length + fs.reduce((n, f) => n + (f.prClosedCount ?? 0), 0)) : null,
+              wrongFlagRate: fs.length ? fs.filter((f) => f.status === "dismissed" && f.dismissReason === "not_wrong").length / fs.length : null,
+              editedBeforeMerge: merged.length ? merged.filter((f) => f.editedBy).length / merged.length : null,
+              highConfidenceShare: fs.length ? fs.filter((f) => f.confidence === "high").length / fs.length : null,
+              highConfidenceAccepted: (() => { const d = fs.filter((f) => f.confidence === "high" && (f.status === "merged" || f.status === "dismissed")); return d.length ? d.filter((f) => f.status === "merged").length / d.length : null; })(),
+              openNow: open.length, oldestOpenDays: open.length ? Math.max(...open.map((f) => (Date.now() - (f.commitAt ?? f.createdAt)) / (24 * H))) : 0,
+              staleDaysTotal: open.reduce((n, f) => n + (Date.now() - (f.commitAt ?? f.createdAt)) / (24 * H), 0),
+              pagesChecked: 48, freshness: (48 - new Set(open.map((f) => f.docsPath)).size) / 48,
             };
           };
           const m0 = new Date(); m0.setDate(1); m0.setHours(0, 0, 0, 0);

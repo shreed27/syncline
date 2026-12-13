@@ -848,7 +848,8 @@ async def github_webhook(request: Request):
                     for f in ws.reference.collection("flags").where("prUrl", "==", pr["html_url"]).stream():
                         f.reference.update({"status": "merged" if pr.get("merged") else "open", "updatedAt": now_ms(),
                                             **({"mergedAt": now_ms()} if pr.get("merged") else {}),
-                                            **({} if pr.get("merged") else {"prUrl": gcf.DELETE_FIELD, "prNumber": gcf.DELETE_FIELD})})
+                                            **({} if pr.get("merged") else {"prUrl": gcf.DELETE_FIELD, "prNumber": gcf.DELETE_FIELD,
+                                                                            "prClosedCount": gcf.Increment(1)})})
                     recompute_health(ws.id)
         elif event == "installation" and p.get("action") in ("deleted", "suspend"):
             for ws in _workspaces_for_installation(inst):

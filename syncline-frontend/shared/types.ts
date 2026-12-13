@@ -127,6 +127,16 @@ export interface Flag {
   recheckedAt?: number;
   dismissReason?: DismissReason;
   dismissNote?: string;
+  /** How sure Syncline is. high: the rules agreed, or the second review passed and the fix only uses values from
+   *  the change. Automatic PRs only include high. */
+  confidence?: "high" | "medium" | "low";
+  /** "rule": found by reading the diff without AI; "rule-value": a changed value found the same way. */
+  source?: "ai" | "rule" | "rule-value";
+  checks?: { rule: boolean; grounded?: boolean | null; verified?: boolean | null };
+  /** Why the second review doubted it, when it did. */
+  reviewNote?: string;
+  /** Fix PRs for this flag that were closed without merging. */
+  prClosedCount?: number;
   owner?: { name: string; email?: string; slackId?: string };
   prUrl?: string;
   prNumber?: number;

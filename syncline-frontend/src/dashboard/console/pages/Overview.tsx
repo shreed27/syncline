@@ -131,7 +131,15 @@ type Event = { key: string; at: number; kind: "found" | "pr" | "merged" | "dismi
 
 const TRIGGER: Record<string, string> = { daily: "Daily check", merge: "Merge check", manual: "Check you ran", audit: "Full audit" };
 
-type ImpactNums = { caught: number; high: number; examples: number; undocumented: number; fixed: number; dismissed: number; medianHoursToFix: number | null; medianHoursCodeToDocs: number | null; pagesFixed: number };
+type ImpactNums = {
+  caught: number; high: number; examples: number; undocumented: number; fixed: number; dismissed: number;
+  medianHoursToFix: number | null; medianHoursCodeToDocs: number | null; pagesFixed: number;
+  acceptance?: number | null; wrongFlagRate?: number | null; editedBeforeMerge?: number | null;
+  highConfidenceShare?: number | null; highConfidenceAccepted?: number | null;
+  openNow?: number; staleDaysTotal?: number; oldestOpenDays?: number; pagesChecked?: number; freshness?: number | null;
+};
+
+const pctText = (x: number | null | undefined) => (x === null || x === undefined ? "—" : `${Math.round(x * 100)}%`);
 
 function hoursText(h: number | null) {
   if (h === null) return "—";
@@ -157,11 +165,25 @@ function Impact() {
     { label: "Broken examples", value: String(a.examples), sub: "code samples that would fail" },
     { label: "Undocumented features", value: String(a.undocumented), sub: "new things no page covered" },
   ];
+  const trust = [
+    { label: "Docs up to date", value: pctText(a.freshness), sub: a.pagesChecked ? `of ${a.pagesChecked} pages checked` : "after the first check" },
+    { label: "Wrong right now", value: String(a.openNow ?? 0), sub: a.openNow ? `oldest ${Math.round(a.oldestOpenDays ?? 0)}d · ${Math.round(a.staleDaysTotal ?? 0)} stale days` : "nothing open" },
+    { label: "Fixes accepted", value: pctText(a.acceptance), sub: "fix PRs merged of PRs decided" },
+    { label: "Sure flags accepted", value: pctText(a.highConfidenceAccepted), sub: `${pctText(a.highConfidenceShare)} of flags were sure` },
+    { label: "Wrong flags", value: pctText(a.wrongFlagRate), sub: "dismissed as “the docs are right”" },
+    { label: "Edited before merge", value: pctText(a.editedBeforeMerge), sub: "fixes people reworded" },
+  ];
   return (
     <section className="card impact enter" style={{ "--i": 4 } as CSSProperties} aria-label="Bugs prevented">
       <header className="card-head"><h2 className="card-title">Bugs prevented</h2><span className="muted">Docs your users would have followed into an error</span></header>
       <ul className="impact-grid">
         {cells.map((c) => (
+          <li key={c.label}><span className="impact-v">{c.value}</span><span className="impact-l">{c.label}</span><span className="impact-s">{c.sub}</span></li>
+        ))}
+      </ul>
+      <h3 className="impact-sub">Accuracy and freshness</h3>
+      <ul className="impact-grid">
+        {trust.map((c) => (
           <li key={c.label}><span className="impact-v">{c.value}</span><span className="impact-l">{c.label}</span><span className="impact-s">{c.sub}</span></li>
         ))}
       </ul>

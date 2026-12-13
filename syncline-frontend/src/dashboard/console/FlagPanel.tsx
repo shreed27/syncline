@@ -88,6 +88,7 @@ export function FlagPanel({ flag, phase, open, visible, panelRef, hideRef, onHid
               <FlagPill status={flag.status} />
               <SevTag s={flag.severity} />
               <KindTag flag={flag} />
+              <ConfTag flag={flag} />
             </p>
             <h2 className="details-title"><Rich text={flag.title} /></h2>
             {flag.status === "merged" && flag.fixedBy === "manual" && (
@@ -124,6 +125,12 @@ export function FlagPanel({ flag, phase, open, visible, panelRef, hideRef, onHid
             )}
             <Disclosure key={`w-${flag.id}`} title="Why it's out of date">
               <p><Rich text={flag.reason} /></p>
+              {checkList(flag).length > 0 && (
+                <ul className="checks" aria-label="How Syncline checked this">
+                  {checkList(flag).map(([ok, text]) => <li key={text} data-ok={ok}>{text}</li>)}
+                </ul>
+              )}
+              {flag.reviewNote && <p className="muted">Second review: {flag.reviewNote}</p>}
             </Disclosure>
             {(flag.codeUrl || flag.docsSourceUrl) && (
               <Disclosure key={`p-${flag.id}`} title="Proof from both sides">
@@ -183,6 +190,29 @@ function Gated({ feature, children }: { feature: Feature; children: ReactNode })
 }
 
 const KIND_LABEL = { example: "Broken example", undocumented: "Not documented" } as const;
+
+const CONF_LABEL = { high: "Sure", medium: "Likely", low: "Check this" } as const;
+const CONF_TONE = { high: "ok", medium: "warn", low: "bad" } as const;
+
+/** How Syncline checked this flag, in words. */
+function checkList(flag: Flag): [boolean, string][] {
+  const c = flag.checks;
+  if (!c) return [];
+  const out: [boolean, string][] = [];
+  if (flag.source === "rule") out.push([true, "Found by reading the code change directly"]);
+  else if (c.rule) out.push([true, "Confirmed by reading the code change directly"]);
+  if (flag.source === "rule-value") out.push([true, "Changed value read from the code"]);
+  if (c.grounded) out.push([true, "The fix only uses values from the change"]);
+  else if (c.grounded === false) out.push([false, "The fix uses something that isn't in the change"]);
+  if (c.verified) out.push([true, "A second review agreed"]);
+  else if (c.verified === false) out.push([false, "A second review doubted it"]);
+  return out;
+}
+
+function ConfTag({ flag }: { flag: Flag }) {
+  if (!flag.confidence) return null;
+  return <span className="tag" data-tone={CONF_TONE[flag.confidence]}>{CONF_LABEL[flag.confidence]}</span>;
+}
 
 function KindTag({ flag }: { flag: Flag }) {
   if (!flag.kind || flag.kind === "statement") return null;
