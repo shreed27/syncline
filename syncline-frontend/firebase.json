@@ -37,8 +37,13 @@
       "public": "redirect-site",
       "redirects": [
         {
-          "source": "**",
-          "destination": "https://syncline.web.app/app/",
+          "source": "/",
+          "destination": "https://syncline.web.app/",
+          "type": 301
+        },
+        {
+          "source": "/:path*",
+          "destination": "https://syncline.web.app/:path*",
           "type": 301
         }
       ]
