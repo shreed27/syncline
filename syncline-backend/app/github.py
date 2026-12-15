@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from .settings import env
 
 API = "https://api.github.com"
+TARBALL_MAX = 1_000_000_000  # compressed bytes
 APP_ID = env("GITHUB_APP_ID")
 CLIENT_ID = env("GITHUB_CLIENT_ID")
 CLIENT_SECRET = env("GITHUB_CLIENT_SECRET")
@@ -102,6 +103,22 @@ class Gh:
             return None
         r.raise_for_status()
         return r.content.decode("utf-8", errors="replace")
+
+    def tarball(self, repo: str, ref: str, dest) -> bool:
+        """The whole repo at `ref` as a .tar.gz on disk. False when it isn't there or is too large to download."""
+        size = 0
+        # The redirect to the download host drops our token by itself; the URL carries its own.
+        with self.c.stream("GET", f"/repos/{repo}/tarball/{ref}", follow_redirects=True, timeout=120) as r:
+            if r.status_code in (404, 409):
+                return False
+            r.raise_for_status()
+            with open(dest, "wb") as out:
+                for chunk in r.iter_bytes(1 << 20):
+                    size += len(chunk)
+                    if size > TARBALL_MAX:
+                        return False
+                    out.write(chunk)
+        return True
 
     def file_with_sha(self, repo: str, path: str, ref: str) -> tuple[str, str] | None:
         data = self.get(f"/repos/{repo}/contents/{path}", ref=ref)

@@ -3,7 +3,6 @@
 Pages are found from the site's sitemap (or the links on its start page) and read as text. URLs come from users,
 so every fetch is https only and refuses hosts that resolve to private, loopback or link-local addresses.
 """
-import ipaddress
 import re
 import socket
 from html.parser import HTMLParser
@@ -12,6 +11,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from fastapi import HTTPException
 
+from . import netsafe
+
 MAX_BYTES = 3_000_000
 MAX_PAGES = 120
 SKIP_EXT = re.compile(r"\.(png|jpe?g|gif|svg|ico|webp|css|js|json|xml|pdf|zip|woff2?|mp4)$", re.I)
@@ -19,13 +20,11 @@ SKIP_EXT = re.compile(r"\.(png|jpe?g|gif|svg|ico|webp|css|js|json|xml|pdf|zip|wo
 
 def _safe_host(host: str) -> None:
     try:
-        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        netsafe.public_ips(host)
     except socket.gaierror:
         raise HTTPException(400, f"Couldn't find {host}. Check the docs site URL.")
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-            raise HTTPException(400, "That URL points to a private address. Use your public docs site.")
+    except netsafe.UnsafeAddress:
+        raise HTTPException(400, "That URL points to a private address. Use your public docs site.")
 
 
 def fetch(url: str) -> tuple[str, str] | None:
@@ -36,7 +35,7 @@ def fetch(url: str) -> tuple[str, str] | None:
             raise HTTPException(400, "The docs site URL should start with https://")
         _safe_host(u.hostname)
         try:
-            with httpx.stream("GET", url, timeout=15, follow_redirects=False, headers={"User-Agent": "SynclineDocsBot/1.0", "Accept": "text/html,application/xhtml+xml,application/xml"}) as r:
+            with netsafe.client().stream("GET", url, timeout=15, follow_redirects=False, headers={"User-Agent": "SynclineDocsBot/1.0", "Accept": "text/html,application/xhtml+xml,application/xml"}) as r:
                 if r.is_redirect and r.headers.get("location"):
                     url = urljoin(url, r.headers["location"])
                     continue

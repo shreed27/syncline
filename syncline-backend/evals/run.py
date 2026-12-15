@@ -3,6 +3,7 @@
     .venv/bin/python -m evals.run                 # all cases, on ANTHROPIC_MODEL (+ ANTHROPIC_BASE_URL) from .env
     .venv/bin/python -m evals.run --no-agent      # skip the before/after agent tasks (fewer AI calls)
     .venv/bin/python -m evals.run --rules-only    # the rule layer alone: no AI calls at all
+    .venv/bin/python -m evals.run --set generated # 102 template cases in 6 languages, scored by kind and language
 
 Runs the exact pipeline a check runs (app/analyze.py: rules, page picking, findings, proof, grounding, second review),
 applies the fixes exactly as a fix PR would, and scores against the labels in cases.py. Every AI answer is cached by
@@ -14,6 +15,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -26,6 +28,7 @@ from app import ai, drift
 from app.analyze import StaticDocs, analyze
 
 from .cases import CASES, DOCS
+from .generated import GENERATED
 
 HERE = Path(__file__).parent
 AGENT_SYSTEM = ("You are a coding agent integrating with the Acme API. Use only the documentation you are given: it is "
@@ -60,8 +63,8 @@ def matches(exp: dict, f: dict) -> bool:
     return exp["before"] in (f.get("before") or "")
 
 
-def fixed_page(page: str, flags: list[dict]) -> str:
-    text = DOCS[page]
+def fixed_page(page: str, flags: list[dict], docs: dict[str, str]) -> str:
+    text = docs[page]
     for f in flags:
         if f["kind"] == "undocumented" and f.get("docsPath") != page:
             continue
@@ -75,9 +78,9 @@ def agent(page_text: str, task: str) -> str:
 
 
 def run_case(c: dict, with_agent: bool, use_ai: bool = True) -> dict:
-    r = {"id": c["id"], "positive": bool(c.get("expect"))}
-    t = time.time()
-    res = analyze(repo=c["repo"], diff=c["diff"], messages=c["messages"], docs=StaticDocs(DOCS), use_ai=use_ai)
+    r = {"id": c["id"], "positive": bool(c.get("expect")), "kind": c.get("kind"), "lang": c.get("lang")}
+    t, docs = time.time(), c.get("docs") or DOCS
+    res = analyze(repo=c["repo"], diff=c["diff"], messages=c["messages"], docs=StaticDocs(docs), use_ai=use_ai)
     flags = res["flags"] + res["missing"]
     picked = (res["stats"].get("picked") or []) + res["stats"]["forcedPages"]
     r.update(picked=picked, flags=flags, dropped=res["stats"]["unproven"], rejected=res["stats"]["rejected"],
@@ -93,7 +96,7 @@ def run_case(c: dict, with_agent: bool, use_ai: bool = True) -> dict:
         used.add(i)
         f = flags[i]
         fix_ok = all(a in (f.get("after") or "") for a in exp["after"])
-        applies = exp.get("undocumented") or drift._apply(DOCS[f["docsPath"]], f, f["docsPath"]) is not None
+        applies = exp.get("undocumented") or drift._apply(docs[f["docsPath"]], f, f["docsPath"]) is not None
         hits.append({"expect": exp, "caught": True, "fix_ok": fix_ok, "applies": bool(applies), "flag": f.get("title")})
     r["hits"] = hits
     r["page_hit"] = all(e["page"] in picked for e in expect if not e.get("undocumented"))
@@ -101,12 +104,12 @@ def run_case(c: dict, with_agent: bool, use_ai: bool = True) -> dict:
 
     if with_agent and use_ai and c.get("agent"):
         a = c["agent"]
-        before = agent(DOCS[a["page"]], a["task"])
-        after_text = fixed_page(a["page"], flags)
+        before = agent(docs[a["page"]], a["task"])
+        after_text = fixed_page(a["page"], flags, docs)
         after = agent(after_text, a["task"])
         ok = lambda s: all(re.search(m, s.strip().strip("`"), re.M) for m in a["must"])  # noqa: E731
         r["agent"] = {"before": before, "after": after, "before_ok": ok(before), "after_ok": ok(after),
-                      "docs_changed": after_text != DOCS[a["page"]]}
+                      "docs_changed": after_text != docs[a["page"]]}
     r["seconds"] = round(time.time() - t, 1)
     return r
 
@@ -167,14 +170,18 @@ def main():
     ap.add_argument("--no-agent", action="store_true")
     ap.add_argument("--only", help="comma-separated case ids")
     ap.add_argument("--rules-only", action="store_true", help="the rule layer alone, no AI calls")
+    ap.add_argument("--set", choices=["core", "generated"], default="core", help="core: the 16 hand-written cases")
+    ap.add_argument("--min-recall", type=float, default=0, help="exit 1 below this (0-1), for CI")
+    ap.add_argument("--min-precision", type=float, default=0)
+    ap.add_argument("--no-save", action="store_true", help="don't add this run to the history")
     args = ap.parse_args()
-    key = dotenv_values(HERE.parent / ".env").get("ANTHROPIC_API_KEY")
+    key = os.environ.get("ANTHROPIC_API_KEY") or dotenv_values(HERE.parent / ".env").get("ANTHROPIC_API_KEY")
     if not key and not args.rules_only:
         sys.exit("Set ANTHROPIC_API_KEY in syncline-backend/.env")
     if args.rules_only:
         ai.MODEL = "rules-only"
     ai._call = _cached_call
-    cases = [c for c in CASES if not args.only or c["id"] in args.only.split(",")]
+    cases = [c for c in (GENERATED if args.set == "generated" else CASES) if not args.only or c["id"] in args.only.split(",")]
     results = []
     with ai.using_key(key, None):
         for c in cases:
@@ -205,21 +212,34 @@ Model: {ai.MODEL}   ({CALLS['new']} new AI calls, {CALLS['cached']} cached)
   High-confidence precision     {pct(s['high_confidence_precision'])}   (what automatic PRs would contain)
   Agent task success            {pct(s['agent_success_before'])} on stale docs → {pct(s['agent_success_after'])} after Syncline's fixes ({s['agent_tasks']} tasks)""")
 
+    for by in ("kind", "lang") if args.set == "generated" else ():
+        print(f"\n  By {by}:")
+        for v in dict.fromkeys(r[by] for r in results):
+            some = [r for r in results if r[by] == v]
+            hits = [h for r in some for h in r["hits"]]
+            print(f"    {v:<24} " + (f"caught {sum(h['caught'] for h in hits)}/{len(hits)}, fix right {sum(h.get('fix_ok', False) for h in hits)}" if hits else "nothing to catch")
+                  + f", wrong flags {sum(len(r['extra']) for r in some)}")
+    failed = [f"{n} {pct(s[n])} is below {pct(m)}" for n, m in (("recall", args.min_recall), ("precision", args.min_precision)) if (s[n] or 0) < m]
+    if failed:
+        print("\nFAILED: " + "; ".join(failed))
+    if args.no_save:
+        sys.exit(1 if failed else 0)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
     (HERE / "results").mkdir(exist_ok=True)
     out = HERE / "results" / f"{stamp}-{re.sub(r'[^\w.-]', '_', ai.MODEL)}.json"
-    out.write_text(json.dumps({"model": ai.MODEL, "at": stamp, "summary": s, "cases": results}, indent=1, default=str))
+    out.write_text(json.dumps({"model": ai.MODEL, "set": args.set, "at": stamp, "summary": s, "cases": results}, indent=1, default=str))
     hist = HERE / "history.csv"
     new = not hist.exists()
     with hist.open("a", newline="") as fh:
         w = csv.writer(fh)
         if new:
             w.writerow(["at", "model", "cases", "breakages", "caught", "recall", "precision", "f1", "false_alarm_cases",
-                        "page_pick_recall", "fix_correct", "fix_applies", "agent_before", "agent_after", "hc_precision"])
+                        "page_pick_recall", "fix_correct", "fix_applies", "agent_before", "agent_after", "hc_precision", "set"])
         w.writerow([stamp, ai.MODEL, len(results), s["breakages"], s["caught"], s["recall"], s["precision"], round(s["f1"], 3),
                     s["false_alarm_cases"], s["page_pick_recall"], s["fix_correct"], s["fix_applies"],
-                    s["agent_success_before"], s["agent_success_after"], s["high_confidence_precision"]])
+                    s["agent_success_before"], s["agent_success_after"], s["high_confidence_precision"], args.set])
     print(f"\nSaved {out.relative_to(HERE.parent)} and appended evals/history.csv")
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

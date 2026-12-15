@@ -205,3 +205,14 @@ def test_reworded_duplicate_of_a_fix_is_dropped(monkeypatch):
            "codeQuote": "def refund_payment(self, payment_id: str, reason: str) -> dict:"}
     _stub(monkeypatch, [fix], [dup])
     assert _run("method-renamed")["missing"] == []
+
+
+def test_new_text_with_backslashes_is_inserted_literally():
+    """A renamed value like a Windows path or regex once crashed the rules ("bad escape")."""
+    from app import facts
+    from app.analyze import StaticDocs
+    diff = '--- src/paths.ts (modified)\n@@ -1 +1 @@\n-export const DATA_DIR = "data_dir_old";\n+export const DATA_DIR = "C:\\\\data\\\\new";\n'
+    docs = StaticDocs({"docs/paths.md": 'Files go in `"data_dir_old"`.\n'})
+    fx = facts.extract(diff)
+    for f in facts.rule_flags(fx, docs) + facts.value_flags(fx, docs):
+        assert "\\" in f["after"]

@@ -17,6 +17,8 @@ export interface Api {
   preview?: boolean;
   onUser(cb: (u: AppUser | null) => void): Unsub;
   signInWithGoogle(): Promise<void>;
+  /** Email and password, for demo accounts on a local dashboard. */
+  signInWithEmail?(email: string, password: string): Promise<void>;
   signOut(): Promise<void>;
   bootstrap(): Promise<{ workspaceId: string }>;
   watchWorkspace(id: string, cb: (w: Workspace | null) => void): Unsub;

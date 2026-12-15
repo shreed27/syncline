@@ -42,7 +42,7 @@ export function Waitlist() {
       <div className="login-pane">
         <a href="/" className="login-brand"><Brand size={32} /></a>
         <motion.div className="login-box" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ type: "spring", bounce: 0, duration: 0.6 }}>
-          <h1>You're on the list</h1>
+          <h1>{saved === "failed" ? "Syncline isn't open to everyone yet" : "You're on the list"}</h1>
           <p className="muted">
             Syncline is opening workspaces in small batches. {saved === "failed" ? "" : <>We'll email <b>{user?.email}</b> as soon as yours is ready{plan ? <>, with the <b>{PLANS[plan].name}</b> launch price kept for you</> : null}.</>}
           </p>

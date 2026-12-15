@@ -15,7 +15,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from . import ai
+from . import ai, limits
 from .core import get_secrets, has, ws_ref
 from .firebase import db
 
@@ -27,13 +27,15 @@ def new_key() -> tuple[str, str]:
     return key, hashlib.sha256(key.encode()).hexdigest()
 
 
-def _workspace_for_key(key: str) -> tuple[str, dict]:
+def _workspace_for_key(key: str, ip: str = "") -> tuple[str, dict]:
     if not key:
         raise HTTPException(401, "Add your Syncline workspace key.")
     snap = db.collection("askKeys").document(hashlib.sha256(key.encode()).hexdigest()).get()
     if not snap.exists:
+        limits.hit(f"bad-key:{ip}", limits.BAD_KEYS)
         raise HTTPException(401, "That Syncline key isn't valid. Make a new one in Settings.")
     ws_id = snap.to_dict()["workspaceId"]
+    limits.hit(f"ask:{ws_id}", limits.KEY)
     w = ws_ref(ws_id).get().to_dict() or {}
     if not has(w, "ask"):
         raise HTTPException(403, "Asking Syncline isn't on this workspace's plan.")
@@ -116,7 +118,7 @@ def slack_signature_ok(signing_secret: str, body: bytes, timestamp: str | None, 
 def _slack_answer(ws_id: str, w: dict, question: str, response_url: str):
     try:
         context = json.dumps({**_health(w), "flags": _flags(ws_id)}, indent=1)
-        with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id):
+        with ai.using_key(ai.stored_conn(get_secrets(ws_id)), ws_id):
             text = ai.answer(question, context)
     except ai.AiError as e:
         text = f"Sorry, I couldn't answer that: {e}"
@@ -126,11 +128,12 @@ def _slack_answer(ws_id: str, w: dict, question: str, response_url: str):
 @router.post("/ask")
 async def ask(request: Request, background: BackgroundTasks):
     ctype = request.headers.get("content-type", "")
+    ip = request.client.host if request.client else ""
     if ctype.startswith("application/x-www-form-urlencoded"):
         raw = await request.body()
         form = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
         try:
-            ws_id, w = _workspace_for_key(request.query_params.get("key", ""))
+            ws_id, w = _workspace_for_key(request.query_params.get("key", ""), ip)
         except HTTPException as e:
             return JSONResponse({"response_type": "ephemeral", "text": e.detail})
         # The key says which workspace; Slack's signature proves the request really came from that workspace's Slack app.
@@ -147,7 +150,7 @@ async def ask(request: Request, background: BackgroundTasks):
         return JSONResponse({"response_type": "ephemeral", "text": f"Looking into: _{question}_ …"})
 
     auth = request.headers.get("authorization", "")
-    ws_id, w = _workspace_for_key(auth.removeprefix("Bearer ").strip() or request.query_params.get("key", ""))
+    ws_id, w = _workspace_for_key(auth.removeprefix("Bearer ").strip() or request.query_params.get("key", ""), ip)
     body = await request.json()
     if isinstance(body, list):
         replies = [r for r in (_rpc(ws_id, w, m) for m in body) if r]

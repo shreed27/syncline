@@ -1,5 +1,6 @@
 // In-memory backend used when no Firebase config is present, so the app can be
 // previewed end to end. All data belongs to a made-up company, "Acme Pay".
+import { AI_PROVIDERS } from "@shared/ai";
 import type { Flag, Repo, Run, Workspace } from "@shared/types";
 import { PLANS, can, type PlanId } from "@shared/plans";
 import type { Api, AppUser, WithId } from "./api";
@@ -360,10 +361,12 @@ export function demoApi(auth?: Api): Api {
           emit();
           return { stillWrong: true, status: "open" } as never;
         }
+        case "agentTest":
+          throw new DemoError("This is sample data. Connect your repos and AI key to test real fixes with an agent.");
         case "askFlag": {
           const f = flags.find((x) => x.id === d.flagId);
           if (!f) throw new DemoError("That flag doesn't exist anymore.");
-          if (!w.settings.ownAiKey) throw new DemoError("Add your Anthropic API key in Settings → AI to ask Syncline about flags.");
+          if (!w.settings.ownAiKey) throw new DemoError("Add your AI key in Settings → AI to ask Syncline about flags.");
           await wait(700);
           const plain = (t: string) => t.replace(/`/g, "");
           const proof = f.codeQuote ? ` In \`${f.codeFile}\` the code now reads \`${f.codeQuote}\`, while \`${f.docsPath}\` still says \`${plain(f.before).trim()}\`.` : "";
@@ -434,6 +437,8 @@ export function demoApi(auth?: Api): Api {
           need("ownerRouting");
           repos = repos.map((r) => (r.id === d.repoId ? { ...r, owner: d.owner ?? undefined } : r));
           break;
+        case "aiModels":
+          return { models: ["sample-model-large", "sample-model-small"] } as never;
         case "integrationStatus":
           return { ...integrations } as never;
         case "createAskKey":
@@ -449,11 +454,11 @@ export function demoApi(auth?: Api): Api {
           if (d.timeZone !== undefined) s.timeZone = d.timeZone;
           if (d.digestEmails !== undefined) { need("emailDigest"); s.digestEmails = d.digestEmails; }
           if (d.slackWebhookUrl !== undefined) { if (d.slackWebhookUrl) need("slackDigest"); integrations.slack = Boolean(d.slackWebhookUrl); s.slackConnected = integrations.slack; }
-          if (d.anthropicKey !== undefined) {
-            const k = String(d.anthropicKey ?? "").trim();
-            if (k && !k.startsWith("sk-ant-")) throw new DemoError("An Anthropic API key starts with sk-ant-. Create one at console.anthropic.com → API keys.");
-            integrations.aiKey = k ? `…${k.slice(-4)}` : null;
-            s.ownAiKey = Boolean(k);
+          if (d.ai !== undefined) {
+            const ai = d.ai as { provider: string; key: string; model: string } | null;
+            integrations.aiKey = ai ? `…${ai.key.slice(-4)}` : null;
+            s.ownAiKey = Boolean(ai);
+            s.ai = ai ? { provider: ai.provider, label: AI_PROVIDERS.find((x) => x.id === ai.provider)?.label ?? "Your AI service", model: ai.model } : undefined;
           }
           if (d.linear !== undefined) { need("tickets"); integrations.linear = Boolean(d.linear); }
           if (d.jira !== undefined) { need("tickets"); integrations.jira = Boolean(d.jira); }

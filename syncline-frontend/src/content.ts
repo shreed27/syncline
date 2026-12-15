@@ -9,7 +9,7 @@ export const FAQ = [
   },
   {
     q: "Do I need my own AI key?",
-    a: "Yes. Syncline uses Claude, on an Anthropic API key you add during setup (create one at platform.claude.com). Your plan pays for Syncline; the AI usage goes on your Anthropic bill.",
+    a: "Yes, and you choose which: Anthropic, OpenAI, Google, Groq, OpenRouter, Mistral or any compatible API, with whichever model you like. Your plan pays for Syncline; the AI usage goes on your bill with that provider.",
   },
   {
     q: "Will it change our docs on its own?",
@@ -17,6 +17,6 @@ export const FAQ = [
   },
   {
     q: "What happens to our code?",
-    a: "Syncline reads only the files you choose to watch, uses them for the comparison, and never trains a model on them. It runs on your own Anthropic API key, so AI usage is billed to your Anthropic account under your own limits and data settings. On Enterprise it can also run in your own cloud.",
+    a: "Syncline reads only the files you choose to watch, uses them for the comparison, and never trains a model on them. The comparison runs on the AI provider you connect, with your own key, so it's billed to your account there under your own limits and data settings. On Enterprise it can also run in your own cloud.",
   },
 ];

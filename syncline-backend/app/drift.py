@@ -2,23 +2,29 @@
 and examples that are now wrong or features with no docs, and record flags with the proof from both sides."""
 import base64
 import fnmatch
+import json
 import re
 import statistics
+import tempfile
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+import zlib
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
 from . import ai
-from . import facts, integrations, webdocs
+from . import agenttest, facts, integrations, jobs, webdocs
 from .analyze import analyze
+from .audit import Auditor
+from .codeindex import CodeIndex, Snapshot
 from .core import get_secrets, has, now_ms, plan_limits, recompute_health, ws_ref
 from .firebase import db
 from .github import Gh
+from .settings import env
 
 DOC_EXT = (".md", ".mdx", ".markdown", ".rst")
 SKIP_FILE = re.compile(r"(^|/)(node_modules|vendor|dist|build|\.next|coverage)/|(\.lock|lock\.json|lock\.yaml|\.min\.js|\.map|\.svg|\.png|\.jpe?g|\.gif|\.ico|\.woff2?|\.snap)$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Cargo\.lock|go\.sum)$")
@@ -31,8 +37,9 @@ TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec|e2e|fixtures?|examples?|\.g
 
 MAX_DIFF_CHARS = 400_000  # roughly 100k tokens
 MAX_PAGE_CHARS = 120_000
-AUDIT_PAGES = 20  # pages per repo in a baseline audit
-AUDIT_CODE_CHARS = 150_000
+AUDIT_PAGES = int(env("AUDIT_PAGES", "300") or 300)  # most pages per repo the AI compares in one audit: the rest go first in the next one
+AUDIT_SAVE_SECONDS = 20  # how often a running audit notes which pages are done, so a restart loses little
+AGENT_TESTS_PER_PR = 5  # each is three short AI calls
 LINK_SCAN_PAGES = 80  # pages searched for the same wrong text elsewhere
 FIRST_CHECK_COMMITS = 30
 
@@ -82,6 +89,24 @@ class Docs:
         self.is_url = not site.get("repo")
         self._pages: list[str] | None = None
         self._text: dict[str, str | None] = {}
+        self.scan_limit: int | None = LINK_SCAN_PAGES  # pages the rules may read; None once all are loaded
+
+    def use(self, texts: dict[str, str]) -> None:
+        """Page texts already in hand, so they aren't fetched one by one."""
+        self._text.update({p: t[:MAX_PAGE_CHARS] for p, t in texts.items()})
+        self.scan_limit = None
+
+    def load_all(self) -> None:
+        """Read a large docs repo in one download, so every page is checked and not just the first 80."""
+        pages = self.pages()
+        if self.is_url or self.scan_limit is None or len(pages) <= LINK_SCAN_PAGES:
+            return
+        snap = _snapshot(self.gh, self.site["repo"], self.site["branch"])
+        if snap:
+            try:
+                self.use({p: snap.docs[p] for p in pages if p in snap.docs})
+            finally:
+                snap.close()
 
     @property
     def can_pr(self) -> bool:
@@ -130,33 +155,31 @@ def _docs_url(site: dict, path: str) -> str | None:
 
 # ---------- Background runs ----------
 
-pool = ThreadPoolExecutor(max_workers=4)
-_running: set[str] = set()
-_running_lock = threading.Lock()
-
-
 def queue_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> bool:
-    """Start a check (trigger "audit" for a full baseline scan) in the background unless one is already running."""
-    with _running_lock:
-        if ws_id in _running:
-            return False
-        _running.add(ws_id)
-    pool.submit(_run_safely, ws_id, trigger, repo_ids)
-    return True
+    """Start a check (trigger "audit" for a full baseline scan) in the background unless one is already running.
+    A merge during a check is checked right after it."""
+    return jobs.enqueue(f"check-{ws_id}", "check", {"ws": ws_id, "trigger": trigger, "repos": repo_ids}, again=trigger == "merge")
 
 
-def _run_safely(ws_id: str, trigger: str, repo_ids: list[str] | None):
-    try:
-        run_check(ws_id, trigger, repo_ids)
-    except Exception:
-        traceback.print_exc()
-    finally:
-        with _running_lock:
-            _running.discard(ws_id)
+def _check_job(p: dict, attempt: int) -> None:
+    if attempt > 1:
+        _close_runs(p["ws"], "The server restarted during this check, so it was started again.")
+    run_check(p["ws"], p["trigger"], p.get("repos"))
+
+
+def _close_runs(ws_id: str, why: str) -> None:
+    """Runs a dead process left open would look like they're still going."""
+    for d in ws_ref(ws_id).collection("runs").order_by("startedAt", direction="DESCENDING").limit(5).stream():
+        if not d.to_dict().get("finishedAt"):
+            d.reference.update({"finishedAt": now_ms(), "error": why})
+
+
+jobs.HANDLERS["check"] = _check_job
+jobs.ON_GIVE_UP["check"] = lambda p: _close_runs(p["ws"], "This check was interrupted three times, so it was stopped. Run it again, or contact us if it keeps happening.")
 
 
 def run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> None:
-    with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id):
+    with ai.using_key(ai.stored_conn(get_secrets(ws_id)), ws_id):
         _run_check(ws_id, trigger, repo_ids)
 
 
@@ -283,7 +306,7 @@ def _also_on(docs: Docs, page: str, before: str) -> list[str]:
     if len(before.strip()) < 12:
         return []
     out = []
-    for p in docs.pages()[:LINK_SCAN_PAGES]:
+    for p in docs.pages()[:docs.scan_limit]:
         if p != page:
             t = docs.text(p)
             if t and before in t:
@@ -293,6 +316,10 @@ def _also_on(docs: Docs, page: str, before: str) -> list[str]:
 
 # ---------- The check ----------
 
+def _site_repos(repos: list[dict], docs: dict[str, "Docs"], site: "Docs") -> list[dict]:
+    return [r for r in repos if (docs.get(r.get("docsSiteId")) or next(iter(docs.values()))) is site]
+
+
 def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> None:
     ref = ws_ref(ws_id)
     w = ref.get().to_dict() or {}
@@ -301,6 +328,7 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
     max_repos, _ = plan_limits(w)
     repos = [(r.id, r.to_dict()) for r in ref.collection("repos").where("enabled", "==", True).stream()]
     repos = sorted(repos, key=lambda x: x[1].get("fullName", ""))[: int(min(max_repos, 1000))]
+    all_repos = [r[1] for r in repos]
     if repo_ids:
         repos = [r for r in repos if r[0] in repo_ids]
     sites = {s["id"]: s for s in w["docsSites"]}
@@ -308,7 +336,7 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
     run_ref = ref.collection("runs").document()
     run_ref.set({"trigger": trigger, "startedAt": now_ms(), "reposChecked": 0, "flagsFound": 0})
     if not ai.has_key():
-        run_ref.update({"finishedAt": now_ms(), "error": "No AI key yet. Add your Anthropic API key in Settings → AI, then run the check again."})
+        run_ref.update({"finishedAt": now_ms(), "error": "No AI key yet. Add your AI key in Settings → AI, then run the check again."})
         ref.update({"lastRun": {"at": now_ms(), "reposChecked": 0, "flagsFound": 0, "trigger": trigger}})
         return
 
@@ -319,6 +347,7 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
     style = s.get("styleRules", "") if has(w, "styleRules") else ""
     ignore = s.get("ignorePaths") or []
     checked = 0
+    index, index_site = None, None
     try:
         with Gh(w["githubInstallationId"]) as gh:
             sync_prs(gh, ref)
@@ -343,6 +372,8 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
             # Don't report what's already open, has a PR, or the team dismissed.
             seen = {(f.get("docsPath"), f.get("before") or f"undoc:{(f.get('title') or '').lower()}")
                     for f in (d.to_dict() for d in ref.collection("flags").where("status", "in", ["open", "pr_open", "dismissed"]).stream())}
+            if trigger == "audit":  # repos that share a docs site are indexed, and audited, together
+                repos.sort(key=lambda r: str(r[1].get("docsSiteId")))
             for repo_id, repo in repos:
                 d = docs.get(repo.get("docsSiteId")) or next(iter(docs.values()))
                 if not d.pages():
@@ -350,7 +381,14 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
                 ctx = {"ref": ref, "w": w, "repo_id": repo_id, "repo": repo, "docs": d, "seen": seen, "style": style, "api_spec": api_spec, "ignore": ignore}
                 try:
                     if trigger == "audit":
+                        if index_site != d.site["id"]:
+                            if index:
+                                index[0].close()
+                            index, index_site = _audit_index(gh, _site_repos(all_repos, docs, d)), d.site["id"]
+                        ctx["index"] = index
                         new = _audit_repo(gh, ctx)
+                        if ctx.get("stopped"):
+                            errors.append(f"{repo['fullName']}: {ctx['stopped']} The next full audit carries on from here")
                     else:
                         new = _diff_repo(gh, ctx)
                     checked += 1
@@ -361,7 +399,6 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
                     traceback.print_exc()
                     errors.append(f"{repo['fullName']}: {type(e).__name__}")
                 run_ref.update({"reposChecked": checked, "flagsFound": len(found)})
-
             sure = [f for f in found if f.get("confidence") == "high"]  # automatic PRs only for what every check agreed on
             if sure and s.get("autoPr") and has(w, "fixPrs"):
                 try:
@@ -371,6 +408,9 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
     except Exception as e:
         traceback.print_exc()
         errors.append(str(getattr(e, "detail", "")) or type(e).__name__)
+    finally:
+        if index:
+            index[0].close()
 
     finish = {"finishedAt": now_ms(), "flagsFound": len(found)}
     if errors:
@@ -465,6 +505,10 @@ def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
         return []
     new: list[dict] = []
     if got["diff"].strip():
+        try:
+            d.load_all()
+        except Exception:
+            traceback.print_exc()  # the check still works page by page
         res = analyze(repo=repo["fullName"], diff=got["diff"], messages=got["messages"], docs=d, style=ctx["style"],
                       api_spec=ctx["api_spec"], feedback=_feedback(ctx["ref"], ctx["repo_id"]))
         flags, missing = res["flags"], res["missing"]
@@ -486,43 +530,88 @@ def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
     return new
 
 
+def _snapshot(gh: Gh, repo: str, ref: str) -> Snapshot | None:
+    """One repo at one commit, unpacked and indexed. None when it can't be downloaded."""
+    with tempfile.TemporaryDirectory(prefix="syncline-tar-") as tmp:
+        dest = Path(tmp) / "repo.tar.gz"
+        return Snapshot.from_tarball(repo, dest) if gh.tarball(repo, ref, dest) else None
+
+
+def _audit_index(gh: Gh, repos: list[dict]) -> tuple[CodeIndex, dict[str, str]]:
+    """(index of every watched repo these docs cover, {repo: commit}). A repo that can't be read in full leaves the
+    index incomplete, so nothing is called missing from the code on partial evidence."""
+    snaps, shas, complete = [], {}, True
+    for repo in repos:
+        name = repo["fullName"]
+        try:
+            head = gh.get(f"/repos/{name}/commits/{repo.get('defaultBranch', 'main')}")
+            if not head:
+                continue  # empty repo: it has no names to miss
+            snap = _snapshot(gh, name, head["sha"])
+        except Exception:
+            traceback.print_exc()
+            snap = None
+        if snap:
+            snaps.append(snap)
+            shas[name] = head["sha"]
+        else:
+            complete = False
+    return CodeIndex(snaps, complete), shas
+
+
 def _audit_repo(gh: Gh, ctx: dict) -> list[dict]:
-    """Baseline audit: every docs page (up to AUDIT_PAGES) against the code that defines what it describes, as it is now."""
+    """Full audit: every docs page about this repo against its code as it is today (audit.py)."""
     repo, d = ctx["repo"], ctx["docs"]
-    branch = repo.get("defaultBranch", "main")
-    head = gh.get(f"/repos/{repo['fullName']}/commits/{branch}")
-    if not head:
-        return []
-    sha = head["sha"]
-    tree = (gh.get(f"/repos/{repo['fullName']}/git/trees/{sha}", recursive=1) or {}).get("tree", [])
-    code_paths = [p for p in source_files(tree) if not ignored(p, ctx.get("ignore"))][:1500]
+    index, shas = ctx["index"]
+    name = repo["fullName"]
+    if name not in index.snaps:
+        raise ai.AiError("couldn't download the code, so it wasn't audited")
+    sha, snap = shas[name], index.snaps[name]
+    if d.site.get("repo") == name:
+        d.use({p: snap.docs[p] for p in d.pages() if p in snap.docs})
+    else:
+        d.load_all()
     new: list[dict] = []
-    if code_paths:
-        pages = sorted(d.pages(), key=lambda p: (p.count("/"), p))[:AUDIT_PAGES]
-        heads = {p: t[:800] for p in pages if (t := d.text(p))}
-        mapping = ai.map_pages_to_code(heads, code_paths) if heads else {}
-        feedback = _feedback(ctx["ref"], ctx["repo_id"])
-        for page, files in mapping.items():
-            code, size = {}, 0
-            for f in files:
-                t = gh.raw_file(repo["fullName"], f, sha)
-                if t and size + len(t) <= AUDIT_CODE_CHARS:
-                    code[f] = t
-                    size += len(t)
-            text = d.text(page)
-            if not code or not text:
-                continue
-            for f in ai.audit_page(repo=repo["fullName"], page_path=page, page_text=text, code=code,
-                                   style_rules=ctx["style"], api_spec=ctx["api_spec"], feedback=feedback):
-                f["docsPath"] = page
-                f["grounded"] = facts.grounded(f, "\n".join(code.values()))
-                f["confidence"] = "medium" if f["grounded"] else "low"
-                saved = _save_flag(ctx, f, kind=f.get("kind") or "statement", sha=sha, commit_at=None,
-                                   evidence=_evidence(f, repo["fullName"], sha, code=code))
-                if saved:
-                    new.append(saved)
-    ctx["ref"].collection("repos").document(ctx["repo_id"]).update({"lastCheckedSha": sha, "lastCheckedAt": now_ms(), "auditedAt": now_ms()})
+    ref = ctx["ref"].collection("repos").document(ctx["repo_id"])
+    memory = ctx["ref"].collection("private").document(f"audit-{ctx['repo_id']}")  # fingerprints and dates, never code or docs
+    checked = _unpack((memory.get().to_dict() or {}).get("checked"))
+    saved_at = time.monotonic()
+
+    def save(force: bool = False) -> None:
+        nonlocal saved_at
+        if force or time.monotonic() - saved_at > AUDIT_SAVE_SECONDS:
+            saved_at = time.monotonic()
+            memory.set({"checked": _pack(checked), "at": now_ms()})
+    auditor = Auditor(repo=name, docs=d, index=index, style=ctx["style"], api_spec=ctx["api_spec"], feedback=_feedback(ctx["ref"], ctx["repo_id"]),
+                      checked=checked, on_progress=save)
+    try:
+        for f in auditor.run(AUDIT_PAGES):
+            code = {f["codeFile"]: snap.read(f["codeFile"]) or ""} if f.get("codeFile") else {}
+            saved = _save_flag(ctx, f, kind=f.get("kind") or "statement", sha=sha, commit_at=None, evidence=_evidence(f, name, sha, code=code))
+            if saved:
+                new.append(saved)
+    except ai.AiError as e:  # keep what was proven so far, and pick up here next time
+        ctx["stopped"] = str(e)
+        ref.update({"lastAudit": auditor.stats})
+        return new
+    finally:
+        pages = set(d.pages())  # forget pages that no longer exist
+        for k in [k for k in checked if k.split(":", 1)[1] not in pages]:
+            del checked[k]
+        save(force=True)
+    ref.update({"lastCheckedSha": sha, "lastCheckedAt": now_ms(), "auditedAt": now_ms(), "lastAudit": auditor.stats})
     return new
+
+
+def _pack(data: dict) -> bytes:
+    return zlib.compress(json.dumps(data, separators=(",", ":")).encode(), 9)
+
+
+def _unpack(blob: bytes | None) -> dict:
+    try:
+        return json.loads(zlib.decompress(blob)) if blob else {}
+    except (ValueError, zlib.error):
+        return {}  # unreadable: every page is checked again
 
 
 # ---------- Fix pull requests ----------
@@ -597,12 +686,52 @@ def open_prs(w: dict, ws_id: str, flags: list[tuple[str, dict]], gh: Gh | None =
             ref = ws_ref(ws_id)
             for fid, _f in applied:
                 ref.collection("flags").document(fid).update({"status": "pr_open", "prUrl": pr["html_url"], "prNumber": pr["number"], "updatedAt": now_ms()})
+            for fid, f in applied[:AGENT_TESTS_PER_PR]:
+                if not f.get("agentTest") and agenttest.testable(f):
+                    queue_agent_test(ws_id, fid)
             results.append({"site": sid, "prUrl": pr["html_url"], "prNumber": pr["number"], "flagIds": [fid for fid, _ in applied], "skipped": [fid for fid, _ in skipped]})
     finally:
         if own:
             gh.__exit__()
     recompute_health(ws_id)
     return results
+
+
+def queue_agent_test(ws_id: str, flag_id: str) -> None:
+    """Best effort: a pull request never fails because its test couldn't be queued."""
+    try:
+        if ai.stored_conn(get_secrets(ws_id)):
+            jobs.enqueue(f"agent-{ws_id}-{flag_id}", "agent", {"ws": ws_id, "flag": flag_id})
+    except Exception:
+        traceback.print_exc()
+
+
+def agent_test(ws_id: str, flag_id: str) -> dict:
+    """Have an agent do a task from this flag's page before and after its fix, and keep the result on the flag."""
+    ref = ws_ref(ws_id)
+    fref = ref.collection("flags").document(flag_id)
+    f, w = fref.get().to_dict(), ref.get().to_dict() or {}
+    site = next((s for s in w.get("docsSites", []) if s["id"] == (f or {}).get("docsSiteId")), None)
+    if not f or not site:
+        raise HTTPException(404, "That flag doesn't exist anymore.")
+    with Gh(w["githubInstallationId"]) as gh:
+        text = Docs(gh, site).text(f.get("docsPath", ""))
+    if not text:
+        raise HTTPException(404, "Syncline couldn't read that docs page.")
+    with ai.using_key(ai.stored_conn(get_secrets(ws_id)), ws_id):
+        res = agenttest.run(f, text)
+    fref.update({"agentTest": res})
+    return res
+
+
+def _agent_job(p: dict, _attempt: int) -> None:
+    try:
+        agent_test(p["ws"], p["flag"])
+    except (ai.AiError, HTTPException) as e:
+        print(f"agent test skipped: {getattr(e, 'detail', e)}")  # can be run again from the flag
+
+
+jobs.HANDLERS["agent"] = _agent_job
 
 
 def open_fix_pr(w: dict, ws_id: str, flag_id: str, flag: dict) -> dict:
@@ -728,15 +857,18 @@ COMMENT_MARK = "<!-- syncline-docs-check -->"
 
 
 def queue_pr_review(ws_id: str, repo_id: str, repo_full: str, number: int) -> None:
-    pool.submit(_review_safely, ws_id, repo_id, repo_full, number)
+    jobs.enqueue(f"pr-{ws_id}-{repo_id}-{number}", "pr", {"ws": ws_id, "repo": repo_id, "name": repo_full, "number": number}, again=True)
 
 
-def _review_safely(ws_id: str, repo_id: str, repo_full: str, number: int) -> None:
-    try:
-        with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id):
-            review_pull_request(ws_id, repo_id, repo_full, number)
-    except Exception:
-        traceback.print_exc()
+def _review_job(p: dict, _attempt: int) -> None:
+    with ai.using_key(ai.stored_conn(get_secrets(p["ws"])), p["ws"]):
+        try:
+            review_pull_request(p["ws"], p["repo"], p["name"], p["number"])
+        except ai.AiError as e:
+            print(f"PR review skipped: {e}")  # the next push to the pull request tries again
+
+
+jobs.HANDLERS["pr"] = _review_job
 
 
 def review_pull_request(ws_id: str, repo_id: str, repo_full: str, number: int) -> dict:
@@ -799,9 +931,9 @@ def review_pull_request(ws_id: str, repo_id: str, repo_full: str, number: int) -
 
 def draft_changelog(w: dict, ws_id: str, repo_full: str, branch: str, days: int = 30) -> dict:
     """Release notes for what merged since the latest GitHub release (or the last `days` days)."""
-    with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id), Gh(w["githubInstallationId"]) as gh:
+    with ai.using_key(ai.stored_conn(get_secrets(ws_id)), ws_id), Gh(w["githubInstallationId"]) as gh:
         if not ai.has_key():
-            raise HTTPException(400, "Add your Anthropic API key in Settings → AI first.")
+            raise HTTPException(400, "Add your AI key in Settings → AI first.")
         rel = gh.get(f"/repos/{repo_full}/releases/latest")
         head = gh.get(f"/repos/{repo_full}/commits/{branch}")
         if not head:
@@ -879,6 +1011,7 @@ def impact(ws_id: str, since_ms: int = 0) -> dict:
     hours = lambda xs: round(statistics.median(xs) / 3_600_000, 1) if xs else None  # noqa: E731
     ratio = lambda a, b: round(a / b, 3) if b else None  # noqa: E731
     dismissed = [f for f in flags if f.get("status") == "dismissed"]
+    tested = [t for f in flags if (t := f.get("agentTest") or {}).get("before")]
     closed_unmerged = sum(int(f.get("prClosedCount") or 0) for f in flags)
     high = [f for f in flags if f.get("confidence") == "high"]
     high_decided = [f for f in high if f.get("status") in ("merged", "dismissed")]
@@ -906,6 +1039,10 @@ def impact(ws_id: str, since_ms: int = 0) -> dict:
         "editedBeforeMerge": ratio(sum(1 for f in pr_merged if f.get("editedBy")), len(pr_merged)),
         "highConfidenceShare": ratio(len(high), len(flags)),
         "highConfidenceAccepted": ratio(sum(1 for f in high_decided if f.get("status") == "merged"), len(high_decided)),
+        # Agent tasks done from the docs, before and after each fix.
+        "agentTasks": len(tested),
+        "agentBefore": ratio(sum(1 for t in tested if t["before"]["ok"]), len(tested)),
+        "agentAfter": ratio(sum(1 for t in tested if t["after"]["ok"]), len(tested)),
         # How up to date the docs are right now.
         "openNow": len(open_now),
         "staleDaysTotal": round(sum(stale_days), 1),

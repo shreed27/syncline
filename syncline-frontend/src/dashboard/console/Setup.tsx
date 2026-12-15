@@ -1,4 +1,5 @@
 // First run: choose a plan → install the GitHub app → pick the docs and product repos → watch the first check.
+import { AiConnect } from "./AiConnect";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { PLANS } from "@shared/plans";
 import type { DocsSite } from "@shared/types";
@@ -17,7 +18,7 @@ type GhRepo = { id: string; fullName: string; defaultBranch: string; private: bo
 const STEPS = [
   { title: "Choose a plan", sub: "Launch prices, billed every 3 months" },
   { title: "Connect GitHub", sub: "Install the Syncline app" },
-  { title: "Pick your repos", sub: "Your docs, the code they describe, and your Claude key" },
+  { title: "Pick your repos", sub: "Your docs, the code they describe, and your AI key" },
   { title: "First check", sub: "See what's out of date" },
 ];
 
@@ -45,7 +46,7 @@ export function Setup({ route }: { route: string }) {
   const step = !active ? 0 : !w.githubInstallationId ? 1 : !ready || route === "edit-repos" ? 2 : 3;
 
   return (
-    <div className="obsidian-analytics-dashboard syncline-console setup-root" data-variant="floating" style={{ "--accent": "#FF5A1F" } as CSSProperties}>
+    <div className="obsidian-analytics-dashboard syncline-console setup-root" data-variant="fill" style={{ "--accent": "#FF5A1F" } as CSSProperties}>
       <div className="setup">
         <aside className="setup-side">
           <a className="setup-brand" href="/"><Mark size={24} /><span>syncline</span></a>
@@ -190,7 +191,6 @@ function PickRepos({ editing = false }: { editing?: boolean }) {
   const [folders, setFolders] = useState<Record<string, string>>(() => Object.fromEntries(existing.map((s) => [s.repo, s.path])));
   const [site, setSite] = useState<DocsSite | null>(separateBefore ? existing[0] : null);
   const [q, setQ] = useState("");
-  const [aiKey, setAiKey] = useState("");
   const hasAi = Boolean(w?.settings.ownAiKey);
   const plan = PLANS[w!.plan];
 
@@ -262,12 +262,7 @@ function PickRepos({ editing = false }: { editing?: boolean }) {
       sites = [{ ...site, path: folderOf(site.repo) ?? site.path }];
       siteFor = () => site.id;
     }
-    if (!hasAi) {
-      const k = aiKey.trim();
-      if (!k) return setError("Add your Anthropic API key so Syncline can run the check.");
-      if ((await run("saveSettings", { anthropicKey: k })) === undefined) return;
-      setAiKey("");
-    }
+    if (!hasAi) return setError("Connect your AI first, so Syncline can run the check.");
     go("start");
     const repos = chosen.map((r) => ({ id: r.id, fullName: r.fullName, defaultBranch: r.defaultBranch, docsSiteId: siteFor(r) }));
     // The first check of a new workspace is a full audit, so drift from before Syncline shows up too.
@@ -394,22 +389,22 @@ function PickRepos({ editing = false }: { editing?: boolean }) {
 
       <section className="setup-card-plain enter" style={{ "--i": 3.5 } as CSSProperties}>
         <h2 className="setup-card-title">
-          <SparkIcon /> Your Claude API key
+          <SparkIcon /> Your AI key
           {hasAi && <span className="ok-chip"><CheckIcon size={12} strokeWidth={2.6} /> Connected</span>}
         </h2>
         {hasAi ? (
-          <p className="setup-sub">Checks and fixes run on your Anthropic key. Change it any time in Settings → AI.</p>
+          <p className="setup-sub">Checks and fixes run on {w?.settings.ai ? <b>{w.settings.ai.label} · {w.settings.ai.model}</b> : "your key"}. Change it any time in Settings → AI.</p>
         ) : (
           <>
-            <p className="setup-sub">Syncline runs on your own Anthropic account, so AI usage is billed to you with your own limits. Create a key at <a className="text-link" href="https://platform.claude.com/settings/keys" target="_blank" rel="noreferrer">platform.claude.com → API keys</a>. It's kept on the server only, never shown again.</p>
-            <input className="input ai-key-input" type="password" autoComplete="off" spellCheck={false} value={aiKey} onChange={(e) => { setAiKey(e.target.value); setError(null); }} placeholder="sk-ant-…" aria-label="Anthropic API key" />
+            <p className="setup-sub">Use any provider and any model. AI usage is billed to your account there, with your own limits. The key is kept on the server only and never shown again.</p>
+            <AiConnect onDone={() => setError(null)} />
           </>
         )}
       </section>
 
       <div className="setup-actions enter" style={{ "--i": 4 } as CSSProperties}>
         <button type="button" className="btn btn-run btn-lg press" disabled={Boolean(busy)} onClick={save}>
-          {busy === "saveSettings" ? "Checking your key…" : busy === "saveSetup" ? "Saving…" : busy === "runNow" ? "Starting the check…" : <>{editing ? "Save and run a check" : "Save and run the first check"} <ArrowRightIcon size={14} /></>}
+          {busy === "saveSetup" ? "Saving…" : busy === "runNow" ? "Starting the check…" : <>{editing ? "Save and run a check" : "Save and run the first check"} <ArrowRightIcon size={14} /></>}
         </button>
         {editing && <button type="button" className="btn btn-lg press" disabled={Boolean(busy)} onClick={() => go("repos")}>Cancel</button>}
       </div>

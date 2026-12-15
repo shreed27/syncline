@@ -24,7 +24,7 @@ const PR_FILTERS: { id: FilterId; label: string }[] = [
 ];
 
 export function FlagsPage({ prsOnly = false }: { prsOnly?: boolean }) {
-  const { flags, has } = useStore();
+  const { flags, repos, has } = useStore();
   const { run, busy, error } = useAction();
   const [made, setMade] = useState<{ prUrl: string; prNumber: number; flagIds: string[] }[] | null>(null);
   const { selected, openFlag } = useConsole();
@@ -32,24 +32,32 @@ export function FlagsPage({ prsOnly = false }: { prsOnly?: boolean }) {
   const [query, setQuery] = useState("");
   const [repo, setRepo] = useState("all");
 
-  const pool = prsOnly ? flags.filter((f) => f.prUrl) : flags;
-  const count = (id: FilterId) => (id === "all" ? pool.length : pool.filter((f) => f.status === id).length);
+  const pool = useMemo(() => (prsOnly ? flags.filter((f) => f.prUrl) : flags), [flags, prsOnly]);
+  const repoNames = useMemo(
+    () => [...new Set([...repos.map((r) => r.fullName), ...pool.map((f) => f.repo)])].sort(),
+    [repos, pool],
+  );
+  const activeRepo = repo !== "all" && repoNames.includes(repo) ? repo : "all";
+  const scoped = useMemo(
+    () => (activeRepo === "all" ? pool : pool.filter((f) => f.repo === activeRepo)),
+    [pool, activeRepo],
+  );
+  const count = (id: FilterId) => (id === "all" ? scoped.length : scoped.filter((f) => f.status === id).length);
   const options = (prsOnly ? PR_FILTERS : FLAG_FILTERS).map((o) => ({ id: o.id, label: <>{o.label}<span className="seg-count">{count(o.id)}</span></> }));
-  const repoNames = useMemo(() => [...new Set(pool.map((f) => f.repo))].sort(), [pool]);
 
   const q = query.trim().toLowerCase();
-  const list = pool
+  const list = scoped
     .filter((f) => filter === "all" || f.status === filter)
-    .filter((f) => repo === "all" || f.repo === repo)
     .filter((f) => !q || `${f.title} ${f.docsPath} ${f.repo}`.toLowerCase().includes(q))
     .sort((a, b) => (filter === "merged" || filter === "dismissed" ? b.updatedAt - a.updatedAt : b.createdAt - a.createdAt));
 
   const toFix = count("open");
+  const repoLabel = activeRepo === "all" ? "" : ` in ${activeRepo.split("/").pop()}`;
   const sub = prsOnly
-    ? `${count("pr_open")} ${count("pr_open") === 1 ? "fix is" : "fixes are"} waiting for review on your docs repo. Merge them on GitHub.`
+    ? `${count("pr_open")} ${count("pr_open") === 1 ? "fix is" : "fixes are"} waiting for review on your docs repo${repoLabel}. Merge them on GitHub.`
     : toFix
-      ? `${toFix} doc ${toFix === 1 ? "page needs" : "pages need"} a fix. Each flag has the exact change.`
-      : "Nothing to fix. Every page matches your code.";
+      ? `${toFix} doc ${toFix === 1 ? "page needs" : "pages need"} a fix${repoLabel}. Each flag has the exact change.`
+      : `Nothing to fix${repoLabel}. Every page matches your code.`;
 
   return (
     <div className="page-content">
@@ -64,10 +72,10 @@ export function FlagsPage({ prsOnly = false }: { prsOnly?: boolean }) {
         </button>
         {!prsOnly && toFix > 1 && has("fixPrs") && (
           <button type="button" className="btn btn-run press" disabled={Boolean(busy)} onClick={async () => {
-            const r = await run<{ prs: { prUrl: string; prNumber: number; flagIds: string[] }[] }>("openPrBatch", repo === "all" ? {} : { flagIds: pool.filter((f) => f.status === "open" && f.repo === repo).map((f) => f.id) });
+            const r = await run<{ prs: { prUrl: string; prNumber: number; flagIds: string[] }[] }>("openPrBatch", activeRepo === "all" ? {} : { flagIds: scoped.filter((f) => f.status === "open").map((f) => f.id) });
             if (r) setMade(r.prs);
           }}>
-            <PullRequestIcon size={14} /> {busy === "openPrBatch" ? "Opening one PR…" : `Fix ${repo === "all" ? `all ${toFix}` : "these"} in one PR`}
+            <PullRequestIcon size={14} /> {busy === "openPrBatch" ? "Opening one PR…" : `Fix ${activeRepo === "all" ? `all ${toFix}` : "these"} in one PR`}
           </button>
         )}
         </div>
@@ -88,8 +96,8 @@ export function FlagsPage({ prsOnly = false }: { prsOnly?: boolean }) {
             <span className="sr-only">Search flags</span>
             <input type="search" value={query} placeholder="Search pages…" onChange={(e) => setQuery(e.target.value)} spellCheck={false} autoComplete="off" />
           </label>
-          {repoNames.length > 1 && (
-            <select className="select" value={repo} onChange={(e) => setRepo(e.target.value)} aria-label="Filter by repo">
+          {repoNames.length > 0 && (
+            <select className="select" value={activeRepo} onChange={(e) => setRepo(e.target.value)} aria-label="Filter by repo">
               <option value="all">All repos</option>
               {repoNames.map((r) => <option key={r} value={r}>{r.split("/").pop()}</option>)}
             </select>
@@ -104,7 +112,7 @@ export function FlagsPage({ prsOnly = false }: { prsOnly?: boolean }) {
           {q && <button type="button" className="btn press" onClick={() => setQuery("")}>Clear search</button>}
         </div>
       ) : (
-        <ul key={`${filter}-${repo}`} className="review-list" aria-label="Flags">
+        <ul key={`${filter}-${activeRepo}`} className="review-list" aria-label="Flags">
           {list.map((f, i) => <FlagRow key={f.id} f={f} index={i} selected={selected === f.id} onOpen={openFlag} prsOnly={prsOnly} />)}
         </ul>
       )}

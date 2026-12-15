@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { motion } from "motion/react";
 import { useStore } from "../lib/store";
 import { Err, Mark } from "../components/ui";
@@ -9,7 +9,24 @@ export function Login() {
   const { api } = useStore();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const plan = pendingPlan();
+  // Demo accounts: local dashboard only, never on the live site.
+  const emailSignIn = import.meta.env.DEV ? api?.signInWithEmail : undefined;
+
+  const signInEmail = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await emailSignIn?.(email.trim(), password);
+    } catch {
+      setError("That email and password didn't work.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const signIn = async () => {
     setBusy(true);
@@ -41,6 +58,13 @@ export function Login() {
             </svg>
             {busy ? "Opening Google…" : "Continue with Google"}
           </button>
+          {emailSignIn && (
+            <form className="login-email" onSubmit={signInEmail}>
+              <input type="email" aria-label="Email" placeholder="Email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} />
+              <input type="password" aria-label="Password" placeholder="Password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+              <button type="submit" className="btn" disabled={busy}>Sign in with email</button>
+            </form>
+          )}
           <Err text={error} />
           {api?.demo && !api.preview && <p className="login-demo">Demo mode: no Google account needed. This preview uses a made-up company.</p>}
           <p className="login-fine">By signing in, you agree to our <a href="/terms" target="_blank" rel="noreferrer">Terms</a> and <a href="/privacy" target="_blank" rel="noreferrer">Privacy Policy</a>.</p>

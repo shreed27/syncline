@@ -23,6 +23,8 @@ def _origin(url: str) -> str:
 # Browsers send only the origin (scheme + host), so APP_URL's path (/app) is dropped here.
 CORS_ORIGINS = [_origin(APP_URL)] + [_origin(o.strip()) for o in env("CORS_ORIGINS").split(",") if o.strip()]
 
+HOSTED = APP_URL.startswith("https://")
+
 DODO_ENV = env("DODO_ENV", "test_mode")
 DODO_BASE = "https://live.dodopayments.com" if DODO_ENV == "live_mode" else "https://test.dodopayments.com"
 DODO_API_KEY = env("DODO_API_KEY")

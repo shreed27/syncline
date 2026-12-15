@@ -52,13 +52,13 @@ export function FlagPanel({ flag, phase, open, visible, panelRef, hideRef, onHid
       setThreads((t) => ({ ...t, [target.id]: (t[target.id] ?? []).map((m) => (m.id === botId ? { ...m, pending: false, text, failed } : m)) }));
       scrollToEnd();
     };
-    // With the workspace's own Anthropic key, Claude answers from the page and the code; without it, from what the flag records.
+    // With the workspace's own AI key, the model answers from the page and the code; without it, from what the flag records.
     if (api && workspaceId && w?.settings.ownAiKey) {
       api.call<{ answer: string }>("askFlag", { workspaceId, flagId: target.id, question, history })
         .then((r) => settle(r.answer))
         .catch((e: { message?: string }) => settle(e.message ?? "Syncline couldn't answer that right now.", true));
     } else {
-      timers.current.push(window.setTimeout(() => settle(`${answerFor(question, target)}\n\nAdd your Anthropic API key in Settings → AI and Syncline answers from the page and the code itself.`), 500));
+      timers.current.push(window.setTimeout(() => settle(`${answerFor(question, target)}\n\nAdd your AI key in Settings → AI and Syncline answers from the page and the code itself.`), 500));
     }
   }
 
@@ -156,6 +156,12 @@ export function FlagPanel({ flag, phase, open, visible, panelRef, hideRef, onHid
               <FixEditor key={flag.id} flag={flag} />
             </Disclosure>
 
+            {flag.kind !== "undocumented" && (
+              <Disclosure key={`a-${flag.id}`} title="Tested with an agent">
+                <AgentTest flag={flag} />
+              </Disclosure>
+            )}
+
             <FlagActions flag={flag} />
 
             {messages.length > 0 && (
@@ -175,6 +181,29 @@ export function FlagPanel({ flag, phase, open, visible, panelRef, hideRef, onHid
         <Composer onSubmit={ask} />
       </div>
     </aside>
+  );
+}
+
+/** Whether a coding agent gets a task right from the page, before and after the fix. */
+function AgentTest({ flag }: { flag: WithId<Flag> }) {
+  const { run, busy, error } = useAction();
+  const t = flag.agentTest;
+  const test = () => run("agentTest", { flagId: flag.id });
+  return (
+    <>
+      {t?.before && t.after ? (
+        <>
+          <p>{t.task}</p>
+          <ul className="checks" aria-label="Agent results">
+            {([["Before the fix", t.before], ["After the fix", t.after]] as const).map(([when, a]) => (
+              <li key={when} data-ok={a.ok}>{when}: {a.ok ? "right" : "wrong"} <code className="code-chip">{a.answer}</code></li>
+            ))}
+          </ul>
+        </>
+      ) : <p>{t?.skipped ?? "Syncline gives a coding agent a small task and this page only, once as it is and once with the fix, and checks both answers."}</p>}
+      <button type="button" className="btn press" disabled={Boolean(busy)} onClick={test}>{busy ? "Testing…" : t ? "Test again" : "Run the test"}</button>
+      {error && <p className="form-error" role="alert">{error}</p>}
+    </>
   );
 }
 
@@ -199,7 +228,9 @@ function checkList(flag: Flag): [boolean, string][] {
   const c = flag.checks;
   if (!c) return [];
   const out: [boolean, string][] = [];
-  if (flag.source === "rule") out.push([true, "Found by reading the code change directly"]);
+  if (flag.source === "parser") out.push([true, "Proven by parsing the example against the code"]);
+  else if (flag.source === "names") out.push([true, "The name appears nowhere in the code"]);
+  else if (flag.source === "rule") out.push([true, "Found by reading the code change directly"]);
   else if (c.rule) out.push([true, "Confirmed by reading the code change directly"]);
   if (flag.source === "rule-value") out.push([true, "Changed value read from the code"]);
   if (c.grounded) out.push([true, "The fix only uses values from the change"]);

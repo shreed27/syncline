@@ -212,7 +212,7 @@ export function Console({ route }: { route: Route }) {
 
   return (
     <ConsoleContext value={ctx}>
-      <div ref={rootRef} className="obsidian-analytics-dashboard syncline-console" data-compact={compact} data-variant="floating" style={{ "--accent": "#FF5A1F" } as CSSProperties} onKeyDown={onKeyDown}>
+      <div ref={rootRef} className="obsidian-analytics-dashboard syncline-console" data-compact={compact} data-variant="fill" style={{ "--accent": "#FF5A1F" } as CSSProperties} onKeyDown={onKeyDown}>
         <div className="window" data-panel-open={panelOpen && panelHere} data-collapsed={collapsed || !panelHere} data-nav-open={navOpen} data-scrim={(overlay && panelOpen && panelHere) || navFloating} data-booted={booted}>
           <nav id={navId} className="rail" aria-label="Primary" data-expanded={navOpen}>
             <button type="button" className="rail-brand press" aria-label="Syncline overview" onClick={() => navigate("overview")}>

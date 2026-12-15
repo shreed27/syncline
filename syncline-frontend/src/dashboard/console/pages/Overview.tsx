@@ -44,7 +44,7 @@ export function OverviewPage() {
       </header>
       {!w.settings.ownAiKey && (
         <p className="notice ai-missing enter" style={{ "--i": 1.5 } as CSSProperties}>
-          Checks are paused: Syncline runs on your own Anthropic API key.
+          Checks are paused: connect your AI (any provider, any model) to run them.
           <button type="button" className="btn btn-run press" onClick={() => navigate("settings")}>Add your key</button>
         </p>
       )}
@@ -137,6 +137,7 @@ type ImpactNums = {
   acceptance?: number | null; wrongFlagRate?: number | null; editedBeforeMerge?: number | null;
   highConfidenceShare?: number | null; highConfidenceAccepted?: number | null;
   openNow?: number; staleDaysTotal?: number; oldestOpenDays?: number; pagesChecked?: number; freshness?: number | null;
+  agentTasks?: number; agentBefore?: number | null; agentAfter?: number | null;
 };
 
 const pctText = (x: number | null | undefined) => (x === null || x === undefined ? "—" : `${Math.round(x * 100)}%`);
@@ -172,6 +173,7 @@ function Impact() {
     { label: "Sure flags accepted", value: pctText(a.highConfidenceAccepted), sub: `${pctText(a.highConfidenceShare)} of flags were sure` },
     { label: "Wrong flags", value: pctText(a.wrongFlagRate), sub: "dismissed as “the docs are right”" },
     { label: "Edited before merge", value: pctText(a.editedBeforeMerge), sub: "fixes people reworded" },
+    ...(a.agentTasks ? [{ label: "Agent tasks right", value: `${pctText(a.agentBefore)} → ${pctText(a.agentAfter)}`, sub: `before and after the fix · ${a.agentTasks} tested` }] : []),
   ];
   return (
     <section className="card impact enter" style={{ "--i": 4 } as CSSProperties} aria-label="Bugs prevented">

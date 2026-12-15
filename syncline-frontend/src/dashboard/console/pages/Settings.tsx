@@ -3,6 +3,7 @@ import { FEATURE_LABEL, PLANS, planFor, type Feature } from "@shared/plans";
 import { useAction, useStore, go } from "../../lib/store";
 import { CheckIcon, LockIcon, LogOutIcon } from "../icons";
 import { Avatar, Switch } from "../ui";
+import { AiConnect } from "../AiConnect";
 
 type Status = { slack: boolean; linear: boolean; jira: boolean; askKey: boolean; slackSigning?: boolean; aiKey?: string | null };
 
@@ -152,40 +153,38 @@ function Workspace() {
 function AiKey({ status, onChange }: { status: Status | null; onChange: (aiKey: string | null) => void }) {
   const { w } = useStore();
   const { save, error, busy, savedKey } = useSave();
-  const [key, setKey] = useState("");
+  const [editing, setEditing] = useState(false);
+  const ai = w?.settings.ai;
   const [cap, setCap] = useState(w?.settings.aiMonthlyCapUsd ? String(w.settings.aiMonthlyCapUsd) : "");
   const connected = status?.aiKey;
   const month = new Date().toISOString().slice(0, 7);
   const used = w?.aiUsage?.[month];
   const capNow = w?.settings.aiMonthlyCapUsd;
   return (
-    <Section title="AI" desc="Syncline runs on your own Anthropic API key: Claude reads your changes and writes the fixes, billed to your Anthropic account with your own limits." index={1.5}>
+    <Section title="AI" desc="Syncline runs on your own AI key. Use any provider and any model: it's billed to your account there, under your own limits." index={1.5}>
       <ul className="setting-list">
-        <Row title="Your Anthropic API key" detail={connected
-          ? <>Checks, fixes and answers run on your key ending <code>{connected}</code>.</>
-          : <>Checks can't run until you add one. Create a key at <a className="text-link" href="https://platform.claude.com/settings/keys" target="_blank" rel="noreferrer">platform.claude.com → API keys</a>. It's checked with Anthropic, kept on the server only, and never sent back to your browser.</>}>
-          {connected ? (
-            <>
-              <span className="ok-chip"><CheckIcon size={12} strokeWidth={2.6} /> Connected</span>
-              <button type="button" className="btn press" disabled={Boolean(busy)} onClick={async () => { if ((await save("ai", { anthropicKey: null })) !== undefined) onChange(null); }}>Remove</button>
-            </>
-          ) : (
-            <form className="setting-ctl" onSubmit={async (e) => {
-              e.preventDefault();
-              if (!key.trim()) return;
-              if ((await save("ai", { anthropicKey: key.trim() })) !== undefined) { onChange(`…${key.trim().slice(-4)}`); setKey(""); }
-            }}>
-              <input className="input input-wide" type="password" autoComplete="off" spellCheck={false} value={key} onChange={(e) => setKey(e.target.value)} placeholder="sk-ant-…" aria-label="Anthropic API key" />
-              <button type="submit" className="btn press" disabled={Boolean(busy) || !key.trim()}>{busy === "ai" ? "Checking…" : "Connect"}</button>
-            </form>
-          )}
-        </Row>
+        {connected && (
+          <Row title={ai ? `${ai.label} · ${ai.model}` : "Your AI key"} detail={<>Checks, fixes and answers run on your key ending <code>{connected}</code>.</>}>
+            <span className="ok-chip"><CheckIcon size={12} strokeWidth={2.6} /> Connected</span>
+            {!editing && <button type="button" className="btn press" disabled={Boolean(busy)} onClick={() => setEditing(true)}>Change</button>}
+            <button type="button" className="btn press" disabled={Boolean(busy)} onClick={async () => { if ((await save("ai", { ai: null })) !== undefined) { onChange(null); setEditing(false); } }}>Remove</button>
+          </Row>
+        )}
+        {(!connected || editing) && (
+          <li className="setting-row setting-row-full">
+            <div>
+              <p className="setting-title">{connected ? "Use a different key or model" : "Connect your AI"}</p>
+              <p className="setting-detail">{connected ? "" : "Checks can't run until you add a key. "}Syncline tests it with one small request, keeps it on the server only, and never sends it back to your browser.</p>
+            </div>
+            <AiConnect onDone={(hint) => { onChange(hint); setEditing(false); }} onCancel={connected ? () => setEditing(false) : undefined} />
+          </li>
+        )}
         <Row title="This month" detail={used
-          ? <>About <b>${used.costUsd.toFixed(2)}</b> across {used.calls} AI {used.calls === 1 ? "call" : "calls"} ({Math.round((used.inputTokens + used.outputTokens) / 1000).toLocaleString()}k tokens). An estimate at list prices; your Anthropic Console has the real bill.</>
+          ? <>{used.costUsd > 0 && <>About <b>${used.costUsd.toFixed(2)}</b> across </>}{used.calls} AI {used.calls === 1 ? "call" : "calls"} ({Math.round((used.inputTokens + used.outputTokens) / 1000).toLocaleString()}k tokens). {used.costUsd > 0 ? "An estimate; your provider has the real bill." : "Your provider has the cost."}</>
           : "No AI use yet this month."}>
           {capNow ? <div className="usage-bar" aria-label={`${Math.round(((used?.costUsd ?? 0) / capNow) * 100)}% of the cap`}><span style={{ width: `${Math.min(100, ((used?.costUsd ?? 0) / capNow) * 100)}%` } as CSSProperties} /></div> : null}
         </Row>
-        <Row title="Monthly cap" detail="Checks pause once this month's estimated spend reaches it, so one busy month can't run up your bill. Empty means no cap.">
+        <Row title="Monthly cap" detail="Checks pause once this month's estimated spend reaches it, so one busy month can't run up your bill. Empty means no cap. Syncline can estimate spend for Claude and OpenRouter only: for other providers, set a limit in your account there.">
           <form className="setting-ctl" onSubmit={(e) => { e.preventDefault(); save("cap", { aiMonthlyCapUsd: cap.trim() ? Number(cap) : null }); }}>
             <span className="cap-input"><span aria-hidden="true">$</span><input className="input" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value.replace(/[^\d.]/g, ""))} placeholder="No cap" aria-label="Monthly AI cap in US dollars" /></span>
             <button type="submit" className="btn press" disabled={Boolean(busy)}>Save</button>

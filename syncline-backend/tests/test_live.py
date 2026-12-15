@@ -21,7 +21,7 @@ def page(docs_pages):
 @pytest.fixture()
 def with_key(ws):
     """A (fake) Anthropic key on the workspace. Claude itself is stubbed in every test that uses this."""
-    secrets_ref(ws).set({"anthropicKey": "sk-ant-test-" + "x" * 40}, merge=True)
+    secrets_ref(ws).set({"anthropicKey": "sk-ant-test-" + "x" * 40}, merge=True)  # as older versions stored it
     ws_ref(ws).update({"settings.ownAiKey": True})
 
 
@@ -202,13 +202,74 @@ def test_new_page_must_be_inside_the_docs_folder(ws, gh_reader):
     assert save("docs/brand-new-page.md") is not None
 
 
+# ---------- Full audit ----------
+
+def test_full_audit_downloads_indexes_and_keeps_progress(ws, with_key, page, monkeypatch):
+    """The real path: the repo's tarball from GitHub, the index, a proven finding saved as a flag, and a resume point when the plan runs out."""
+    path, line = page
+    ref = ws_ref(ws)
+    from app import audit
+    from app.codeindex import CodeIndex
+    opened = []
+    monkeypatch.setattr(audit.Auditor, "pages", lambda self: (opened.append(self.index), [path])[1])
+    monkeypatch.setattr(audit, "missing_passages", lambda t, ix: [])
+
+    def check_page(self, p):
+        yield {"kind": "statement", "docsPath": p, "title": "t", "reason": "r", "severity": "low", "before": line, "after": line + "!", "codeFile": "",
+               "codeQuote": "", "source": "ai", "grounded": True, "verified": True, "confidence": "high"}
+        raise ai.AiLimit("Plan used up.")
+    monkeypatch.setattr(audit.Auditor, "check_page", check_page)
+    drift.run_check(ws, "audit", [REPO_ID])
+    assert isinstance(opened[0], CodeIndex) and opened[0].complete and opened[0].snaps[DOCS_REPO].docs
+    assert not opened[0].snaps[DOCS_REPO].root.exists()  # the download is deleted afterwards
+    flags = [f.to_dict() for f in ref.collection("flags").stream()]
+    assert [f["before"] for f in flags] == [line]
+    run = next(iter(ref.collection("runs").stream())).to_dict()
+    assert run["flagsFound"] == 1 and "Plan used up" in run["error"]
+    repo = ref.collection("repos").document(REPO_ID).get().to_dict()
+    done = drift._unpack(ref.collection("private").document(f"audit-{REPO_ID}").get().to_dict()["checked"])
+    assert done == {} and "auditedAt" not in repo  # this page wasn't finished, so the next audit starts with it
+
+
+# ---------- Connecting an AI ----------
+
+def test_connect_switch_and_remove_any_ai(api, ws, monkeypatch):
+    """Any provider and model can be saved and removed; the key is never sent back, and never reused for another address."""
+    key = "gsk_test_" + "y" * 30
+    monkeypatch.setattr(ai, "check_key", lambda c: None)
+    code, _ = api("saveSettings", ai={"provider": "groq", "key": key, "model": "any/model-at-all"})
+    w = ws_ref(ws).get().to_dict()
+    assert code == 200 and w["settings"]["ai"] == {"provider": "groq", "label": "Groq", "model": "any/model-at-all"}
+    assert key not in str(w) and api("integrationStatus")[1]["aiKey"] == "…yyyy"
+    assert ai.stored_conn(drift.get_secrets(ws)).model == "any/model-at-all"
+    assert api("saveSettings", ai={"provider": "groq", "model": "another"})[0] == 200  # same key, new model
+    assert api("aiModels", ai={"provider": "custom", "baseUrl": "https://example.com/v1"})[0] == 400  # won't send it elsewhere
+    monkeypatch.setattr(ai, "check_key", lambda c: "Groq rejected the AI key.")
+    assert api("saveSettings", ai={"provider": "groq", "key": "bad", "model": "m"})[0] == 400
+    assert ai.stored_conn(drift.get_secrets(ws)).model == "another"  # a failed change leaves the working one in place
+    assert api("saveSettings", ai=None)[0] == 200 and api("integrationStatus")[1]["aiKey"] is None
+
+
+def test_agent_test_is_stored_and_counted(api, add_flag, flag_doc, page, with_key, monkeypatch):
+    path, line = page
+    monkeypatch.setattr(ai, "agent_task", lambda **k: "Name the option.")
+    monkeypatch.setattr(ai, "agent_answer", lambda task, page_text: "new_option_name" if "new_option_name" in page_text else "old_option_name")
+    fid = add_flag(docsPath=path, before=line, after="Use `new_option_name`.")
+    monkeypatch.setattr(drift.agenttest, "_pieces", lambda f: ({"old_option_name"}, {"new_option_name"}))
+    code, res = api("agentTest", flagId=fid)
+    assert code == 200 and not res["agentTest"]["before"]["ok"] and res["agentTest"]["after"]["ok"], res
+    assert flag_doc(fid)["agentTest"]["task"] == "Name the option."
+    nums = api("impact")[1]["allTime"]
+    assert (nums["agentTasks"], nums["agentBefore"], nums["agentAfter"]) == (1, 0.0, 1.0)
+
+
 # ---------- Asking about a flag ----------
 
 def test_ask_flag_needs_a_key(api, add_flag, page):
     path, line = page
     fid = add_flag(docsPath=path, before=line, after="x")
     code, res = api("askFlag", flagId=fid, question="Why?")
-    assert code == 400 and "Anthropic API key" in res["error"]
+    assert code == 400 and "Add your AI key" in res["error"]
 
 
 def test_ask_flag_reads_the_page_and_code(api, add_flag, page, with_key, gh_reader, monkeypatch):
@@ -220,7 +281,7 @@ def test_ask_flag_reads_the_page_and_code(api, add_flag, page, with_key, gh_read
     got = {}
 
     def fake(question, flag, page_text, cf, code_text, history):
-        got.update(question=question, page_text=page_text, code_file=cf, code_text=code_text, history=history, key=ai._workspace_key.get())
+        got.update(question=question, page_text=page_text, code_file=cf, code_text=code_text, history=history, key=ai._conn.get().key)
         return "Because the code changed."
     monkeypatch.setattr(ai, "answer_flag", fake)
     history = [{"role": "user", "text": "hi"}, {"role": "assistant", "text": "hello"}, "junk"]

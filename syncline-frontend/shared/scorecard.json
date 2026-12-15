@@ -1,0 +1,12 @@
+{
+  "cases": 16,
+  "models": {
+    "gpt-oss-120b": {
+      "at": "2026-12-14",
+      "caught": 11,
+      "breakages": 12,
+      "wrongFlags": 0,
+      "fixesRight": 11
+    }
+  }
+}

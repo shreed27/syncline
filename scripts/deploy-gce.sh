@@ -6,6 +6,7 @@
 # Firebase access uses the server's own Google identity, so no key file is needed. Other secrets come from
 # syncline-backend/.env, are copied to the server with owner-only permissions, and are never printed.
 #
+# The free e2-micro has 1 GB of memory: enough for small repos. For large ones: GCE_MACHINE=e2-medium (about $25 a month).
 # Needs billing (Blaze) on the Firebase project. Re-running ships the current code and restarts the API.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,6 +15,9 @@ PY=syncline-backend/.venv/bin/python
 ENV_FILE=syncline-backend/.env
 PEM=syncline-backend/github-app.pem
 G="gcloud --project $PROJECT --quiet"
+# Stop before changing anything when the project can't be billed.
+[ "$(gcloud billing projects describe $PROJECT --billing-project $PROJECT --format 'value(billingEnabled)' < /dev/null 2> /dev/null)" = True ] || {
+  echo "Billing is off for $PROJECT. Turn it on at https://console.cloud.google.com/billing/linkedaccount?project=$PROJECT and run this again."; exit 1; }
 
 [ -f "$PEM" ] || { echo "Missing $PEM (the GitHub App private key)."; exit 1; }
 
@@ -39,7 +43,7 @@ URL="https://$HOST"
 $G compute firewall-rules describe $VM-web > /dev/null 2>&1 || \
   $G compute firewall-rules create $VM-web --allow tcp:80,tcp:443 --target-tags $VM-web > /dev/null
 if ! $G compute instances describe $VM --zone $ZONE > /dev/null 2>&1; then
-  $G compute instances create $VM --zone $ZONE --machine-type e2-micro \
+  $G compute instances create $VM --zone $ZONE --machine-type "${GCE_MACHINE:-e2-micro}" \
     --image-family debian-12 --image-project debian-cloud --boot-disk-size 30GB --boot-disk-type pd-standard \
     --address "$IP" --tags $VM-web --scopes cloud-platform > /dev/null
   SA=$($G compute instances describe $VM --zone $ZONE --format 'value(serviceAccounts[0].email)')

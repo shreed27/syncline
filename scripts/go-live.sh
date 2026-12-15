@@ -6,6 +6,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 PROJECT=syncline-app-xj5b1 REGION=us-central1 SERVICE=syncline-api
 ENV_FILE=syncline-backend/.env
+# Stop before changing anything when the project can't be billed.
+[ "$(gcloud billing projects describe $PROJECT --billing-project $PROJECT --format 'value(billingEnabled)' < /dev/null 2> /dev/null)" = True ] || {
+  echo "Billing is off for $PROJECT. Turn it on at https://console.cloud.google.com/billing/linkedaccount?project=$PROJECT and run this again."; exit 1; }
 
 # 1. A GitHub webhook secret, so the hosted API can verify GitHub's events.
 if ! grep -q '^GITHUB_WEBHOOK_SECRET=.' "$ENV_FILE"; then
@@ -24,13 +27,10 @@ URL=$(gcloud run services describe $SERVICE --project $PROJECT --region $REGION 
 curl -fsS "$URL/health" > /dev/null && echo "API is up: $URL"
 
 # 3. Webhooks: Dodo (payments, renewals, cancellations) and the GitHub App (merges, PR warnings).
-OUT=$(syncline-backend/.venv/bin/python scripts/golive_hooks.py "$URL")
-echo "$OUT"
-if grep -q NEW_DODO_SECRET=1 <<< "$OUT"; then
-  SECRET=$(grep '^DODO_WEBHOOK_SECRET=' "$ENV_FILE" | cut -d= -f2-)
-  gcloud run services update $SERVICE --project $PROJECT --region $REGION --update-env-vars "DODO_WEBHOOK_SECRET=$SECRET" --quiet > /dev/null
-  echo "Dodo signing secret added to the API"
-fi
+PY=syncline-backend/.venv/bin/python
+$PY scripts/golive_hooks.py dodo "$URL"   # saves the signing secret to .env
+scripts/deploy-api.sh   # again, now with the signing secret
+$PY scripts/golive_hooks.py github "$URL"
 
 # 4. The website: real app, real data, live checkout.
 sed -i '' 's/^VITE_PREVIEW=.*/VITE_PREVIEW=/' syncline-frontend/.env.production

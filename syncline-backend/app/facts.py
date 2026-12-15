@@ -17,6 +17,20 @@ import re
 
 # A token: a quoted string, an inline-code span, a CLI flag, a URL path, an identifier (dotted allowed), a number.
 TOKEN = re.compile(r'"[^"\n]*"|\'[^\'\n]*\'|`[^`\n]*`|--?[A-Za-z][\w-]*|/[\w{}/.:-]+|[A-Za-z_]\w*(?:\.\w+)*|\d+(?:\.\d+)*|\S')
+# Docs that record the past: never rewritten to match today's code.
+HISTORICAL = re.compile(r"(^|/)(releases?|changelogs?|change-log|history|announcements?|news|blog|migrations?|"
+                        r"upgrad(e|ing)|refactor|specs?|rfcs?|adrs?|decisions)(/|\.|-|_)|(^|/)changelog\b", re.I)
+# Language keywords and built-in types: a swap between them is a code edit, not a rename users see.
+LANGUAGE_WORDS = {"unknown", "never", "any", "void", "null", "undefined", "string", "number", "boolean", "object",
+                  "bigint", "symbol", "Error", "Promise", "ReturnType", "Record", "Partial", "Required", "Readonly",
+                  "Pick", "Omit", "Array", "Map", "Set", "Date", "None", "True", "False", "true", "false", "self",
+                  "this", "super", "int", "str", "float", "bool", "dict", "list", "tuple", "Exception", "Awaited"}
+
+
+def historical(path: str) -> bool:
+    return bool(HISTORICAL.search(path or ""))
+
+
 NUMBER = re.compile(r"^\d+(?:\.\d+)*$")
 VERSION = re.compile(r"\d+(?:\.\d+)+")
 KEYWORDS = {
@@ -80,7 +94,7 @@ def _pairs(patch: list[str]) -> tuple[list[tuple[str, str]], list[str], list[str
 
 def _name_of(line: str) -> str:
     """The name a value belongs to: the identifier before `=` or `:` on the line, e.g. DEFAULT_TIMEOUT."""
-    m = re.search(r"([A-Za-z_][\w.-]*)\s*[:=]", line)
+    m = re.search(r"([A-Za-z_][\w.-]*)\??\s*(?::(?!:)|(?<![=!<>])=(?!=))", line)
     return m.group(1) if m else ""
 
 
@@ -91,8 +105,10 @@ def _interesting(tok: str) -> bool:
     return bool(re.search(r"[A-Za-z]", b))
 
 
-def extract(diff: str) -> list[dict]:
-    """Renames and value changes in a diff. Each: {kind: rename|value, old, new, name, file, line}."""
+def extract(diff: str, code_has=None) -> list[dict]:
+    """Renames and value changes in a diff. Each: {kind: rename|value, old, new, name, file, line, gone}.
+    `code_has(name)`, when given, says whether a name still appears anywhere in the new codebase: a rename only
+    counts as "gone" when the old name left the code entirely, not just the lines this diff touched."""
     facts: list[dict] = []
     seen = set()
     for path, patch in _files(diff):
@@ -100,6 +116,7 @@ def extract(diff: str) -> list[dict]:
             continue
         pairs, _removed, added = _pairs(patch)
         added_tokens = {_bare(t) for ln in added for t in _tokens(ln)}
+        added_tokens |= {part for t in list(added_tokens) for part in re.split(r"[.\[\]()]", t) if part}
         for old_line, new_line in pairs:
             a, b = _tokens(old_line), _tokens(new_line)
             sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
@@ -109,12 +126,14 @@ def extract(diff: str) -> list[dict]:
                 if op != "replace" or i2 - i1 != 1 or j2 - j1 != 1:
                     continue
                 old, new = _bare(a[i1]), _bare(b[j1])
-                if old == new:
+                if old == new or old in LANGUAGE_WORDS or new in LANGUAGE_WORDS:
                     continue
                 quoted = a[i1][0] in "\"'" and b[j1][0] in "\"'"
                 if NUMBER.match(old) and NUMBER.match(new):
                     kind = "value"
                 elif _interesting(a[i1]) and _interesting(b[j1]):
+                    if re.search(r"\s", old) or re.search(r"\s", new):
+                        continue  # a sentence or message changed: that's wording, not a renamed name
                     kind = "rename"
                 elif quoted:
                     # A short string value ("us" -> "eu") or one wrapping a version (">=3.8" -> ">=3.10").
@@ -130,6 +149,10 @@ def extract(diff: str) -> list[dict]:
                 seen.add(key)
                 facts.append({"kind": kind, "old": old, "new": new, "name": _name_of(new_line) or _name_of(old_line),
                               "file": path, "line": new_line.strip(), "gone": old not in added_tokens})
+    if code_has:
+        for f in facts:
+            if f["kind"] == "rename" and f["gone"] and code_has(f["old"]):
+                f["gone"] = False
     return facts
 
 
@@ -176,14 +199,29 @@ def _in_code(text: str, tok: str) -> bool:
 
 
 def _mentions_value(line: str, f: dict) -> bool:
-    words = _words(f["name"])
-    return _has_token(line, f["old"]) and (not words or any(w in line.lower() for w in words))
+    """The line states the old value next to the setting's name. Every word of the name must be there (for a dotted
+    path, of its last part), and a word value like "package" must look like a value (quoted or in code), not prose."""
+    words = _words(f["name"].split(".")[-1])
+    if not _has_token(line, f["old"]) or not all(w in line.lower() for w in words):
+        return False
+    if NUMBER.match(f["old"]) or VERSION.fullmatch(f["old"]):
+        return True
+    q = re.escape(f["old"])
+    low = line.lower()
+    for m in re.finditer(rf"[\"'`]{q}[\"'`]|`[^`\n]*(?<![\w-]){q}(?![\w-])[^`\n]*`", line):
+        # the value must sit right after its name (`| region | "us" |`, `kind: "npm"`), not just share the line
+        name_at = max((low.rfind(w, 0, m.start()) for w in words), default=-1) if words else m.start()
+        if name_at != -1 and m.start() - name_at <= 40:
+            return True
+    return False
 
 
-def pages_mentioning(facts: list[dict], docs, limit: int = 80) -> list[str]:
+def pages_mentioning(facts: list[dict], docs, limit: int | None = None) -> list[str]:
     """Pages that mention something the change renamed, or a changed value next to its name."""
     out = []
-    for p in docs.pages()[:limit]:
+    for p in docs.pages()[:limit or getattr(docs, "scan_limit", None)]:
+        if historical(p):
+            continue
         t = docs.text(p) or ""
         for f in facts:
             if f["kind"] == "rename" and _in_code(t, f["old"]):
@@ -201,14 +239,16 @@ def _code_spans(line: str, in_fence: bool) -> list[tuple[int, int]]:
     return [(m.start(), m.end()) for m in re.finditer(r"`[^`\n]+`", line)]
 
 
-def rule_flags(facts: list[dict], docs, limit: int = 80) -> list[dict]:
+def rule_flags(facts: list[dict], docs, limit: int | None = None) -> list[dict]:
     """Docs code (inline code or code blocks) that still uses a name the change removed, with the name replaced.
     Only names that are gone from the new code are used, so a rename that kept the old name around flags nothing."""
     renames = [f for f in facts if f["kind"] == "rename" and f["gone"]]
     out = []
     if not renames:
         return out
-    for p in docs.pages()[:limit]:
+    for p in docs.pages()[:limit or getattr(docs, "scan_limit", None)]:
+        if historical(p):
+            continue
         text = docs.text(p) or ""
         in_fence = False
         for line in text.splitlines():
@@ -224,7 +264,7 @@ def rule_flags(facts: list[dict], docs, limit: int = 80) -> list[dict]:
                 pieces, last, changed = [], 0, False
                 for s, e in _code_spans(new_line, in_fence):
                     seg = new_line[s:e]
-                    rep = pat.sub(f["new"], seg)
+                    rep = pat.sub(lambda _m: f["new"], seg)  # literal: new text may hold backslashes
                     pieces.append(new_line[last:s] + rep)
                     last = e
                     changed = changed or rep != seg
@@ -284,13 +324,15 @@ def grounded(flag: dict, diff: str) -> bool:
     return all(_in_source(x, source) for x in added)
 
 
-def value_flags(facts: list[dict], docs, limit: int = 80) -> list[dict]:
+def value_flags(facts: list[dict], docs, limit: int | None = None) -> list[dict]:
     """Docs lines that still state a changed value next to its name (`| Timeout | 30 seconds |` after DEFAULT_TIMEOUT
     went 30 -> 10), with the first mention of the old value replaced. Values are more ambiguous than names, so these
     only become high confidence when the second review agrees (source "rule-value")."""
     values = [f for f in facts if f["kind"] == "value" and _words(f["name"])]
     out = []
-    for p in docs.pages()[:limit]:
+    for p in docs.pages()[:limit or getattr(docs, "scan_limit", None)]:
+        if historical(p):
+            continue
         text = docs.text(p) or ""
         for line in text.splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
@@ -298,7 +340,7 @@ def value_flags(facts: list[dict], docs, limit: int = 80) -> list[dict]:
             for f in values:
                 if _mentions_value(line, f):
                     pat = re.compile(r"(?<![\w.-])" + re.escape(f["old"]) + r"(?![\w-]|\.\d)")
-                    new_line = pat.sub(f["new"], line, count=1)
+                    new_line = pat.sub(lambda _m: f["new"], line, count=1)
                     if new_line != line:
                         out.append({
                             "kind": "statement", "docsPath": p, "before": line, "after": new_line,
@@ -335,3 +377,31 @@ def defined_name(code: str) -> str:
     if not m:
         m = re.search(r"([A-Za-z_][\w-]*)\??\s*[:=]", code or "")
     return m.group(1) if m else ""
+
+
+# ---------- Quotes from models that don't copy exactly ----------
+
+# Some models write a non-breaking hyphen, a curly quote or a hard space where the page has the plain one.
+PLAIN = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u00a0": " ", "\u202f": " "})
+
+
+def snap(quote: str, text: str) -> str:
+    """The exact passage of `text` that `quote` copies but for such characters and spacing. "" when there isn't exactly one."""
+    quote = quote.strip("\n")
+    if not quote.strip():
+        return ""
+    if quote in text:
+        return quote
+    words = quote.translate(PLAIN).split()
+    if sum(map(len, words)) < 8:
+        return ""
+    found = list(re.finditer(r"\s+".join(map(re.escape, words)), text.translate(PLAIN)))  # PLAIN maps one character to one
+    return text[found[0].start():found[0].end()] if len(found) == 1 else ""
+
+
+def snap_finding(f: dict, text: str) -> dict:
+    """`before` as the page has it, and no look-alike characters in `after` that the page doesn't use."""
+    f["before"] = snap(f.get("before") or "", text) or f.get("before") or ""
+    f["after"] = "".join(c if c in text else c.translate(PLAIN) for c in f.get("after") or "")
+    f["title"] = (f.get("title") or "").translate(PLAIN)
+    return f

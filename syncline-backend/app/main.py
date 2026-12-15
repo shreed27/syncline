@@ -1,4 +1,5 @@
 """Syncline API. The dashboard reads Firestore directly; every write goes through here."""
+import hmac
 import re
 import time
 import traceback
@@ -10,8 +11,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from google.cloud import firestore as gcf
 
-from . import ai, ask, dodo, drift, github, integrations, reports, settings, webdocs
-from .core import get_secrets, has, need, paid, plan_limits, recompute_health, secrets_ref, ws_ref
+from . import ai, ask, dodo, drift, github, integrations, jobs, providers, reports, settings, webdocs
+from .core import get_secrets, has, need, paid, plan_limits, recompute_health, save_secrets, ws_ref
 from .firebase import User, current_user, db, workspace_for
 
 app = FastAPI(title="Syncline API")
@@ -22,13 +23,21 @@ app.include_router(ask.router)
 def _startup():
     if settings.env("ENABLE_SCHEDULER", "1") == "1":
         drift.start_scheduler()
+    jobs.start()
+
+
+@app.on_event("shutdown")
+def _shutdown():
+    jobs.release()
+
+
 app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 
 
 @app.exception_handler(HTTPException)
 async def http_error(_req, exc: HTTPException):
     # The dashboard shows `error` to the user.
-    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
 
 @app.exception_handler(RequestValidationError)
@@ -479,7 +488,7 @@ def recheck_flag(body: dict = Body(...), user: User = Depends(current_user)):
 
 @app.post("/api/askFlag")
 def ask_flag(body: dict = Body(...), user: User = Depends(current_user)):
-    """Answer a question about one flag with Claude, reading its docs page and the code that proves it."""
+    """Answer a question about one flag, reading its docs page and the code that proves it."""
     ws_id = body.get("workspaceId", "")
     _ref, w = workspace_for(user, ws_id)
     _fref, f = _flag(ws_id, body.get("flagId"))
@@ -487,9 +496,9 @@ def ask_flag(body: dict = Body(...), user: User = Depends(current_user)):
     if not question:
         raise HTTPException(400, "Ask a question about this flag.")
     history = [m for m in (body.get("history") or []) if isinstance(m, dict)][-8:]
-    key = get_secrets(ws_id).get("anthropicKey")
+    key = ai.stored_conn(get_secrets(ws_id))
     if not key:
-        raise HTTPException(400, "Add your Anthropic API key in Settings → AI to ask Syncline about flags.")
+        raise HTTPException(400, "Add your AI key in Settings → AI to ask Syncline about flags.")
     page_text = code_text = None
     site = next((s for s in w.get("docsSites", []) if s["id"] == f.get("docsSiteId")), None)
     if w.get("githubInstallationId"):
@@ -511,6 +520,20 @@ def ask_flag(body: dict = Body(...), user: User = Depends(current_user)):
         except ai.AiError as e:
             raise HTTPException(400, str(e))
     return {"answer": text}
+
+
+@app.post("/api/agentTest")
+def agent_test(body: dict = Body(...), user: User = Depends(current_user)):
+    """Have an agent do a small task from this flag's page, before and after the fix."""
+    ws_id = body.get("workspaceId", "")
+    workspace_for(user, ws_id)
+    ref, _f = _flag(ws_id, body.get("flagId"))
+    if not ai.stored_conn(get_secrets(ws_id)):
+        raise HTTPException(400, "Add your AI key in Settings → AI to test this fix with an agent.")
+    try:
+        return {"agentTest": drift.agent_test(ws_id, ref.id)}
+    except ai.AiError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/api/coverage")
@@ -565,9 +588,9 @@ def review_pr(body: dict = Body(...), user: User = Depends(current_user)):
     n = body.get("number")
     if not isinstance(n, int) or n < 1:
         raise HTTPException(400, "Give the pull request number.")
-    with ai.using_key(get_secrets(ws_id).get("anthropicKey"), ws_id):
+    with ai.using_key(ai.stored_conn(get_secrets(ws_id)), ws_id):
         if not ai.has_key():
-            raise HTTPException(400, "Add your Anthropic API key in Settings → AI first.")
+            raise HTTPException(400, "Add your AI key in Settings → AI first.")
         try:
             return drift.review_pull_request(ws_id, body["repoId"], repo["fullName"], n)
         except ai.AiError as e:
@@ -636,7 +659,32 @@ def integration_status(body: dict = Body(...), user: User = Depends(current_user
     workspace_for(user, body.get("workspaceId", ""))
     sec = get_secrets(body["workspaceId"])
     return {"slack": bool(sec.get("slackWebhookUrl")), "linear": bool(sec.get("linear")), "jira": bool(sec.get("jira")), "askKey": bool(sec.get("askKeyHash")), "slackSigning": bool(sec.get("slackSigningSecret")),
-            "aiKey": f"…{sec['anthropicKey'][-4:]}" if sec.get("anthropicKey") else None}
+            "aiKey": _ai_key_hint(sec)}
+
+
+def _ai_key_hint(sec: dict) -> str | None:
+    key = (sec.get("ai") or {}).get("key") or sec.get("anthropicKey")
+    return f"…{key[-4:]}" if key else None
+
+
+def _ai_conn(ws_id: str, data) -> providers.Conn:
+    """The connection the user entered. With no key, the saved one is reused, but only for the provider it was saved
+    with, so nobody can point a teammate's key at another address."""
+    data = dict(data) if isinstance(data, dict) else {}
+    if not str(data.get("key") or "").strip():
+        saved = get_secrets(ws_id).get("ai") or {}
+        if not saved.get("key") or data.get("provider") != saved["provider"]:
+            raise HTTPException(400, "Enter your API key.")
+        return providers.Conn(saved["provider"], saved["label"], str(data.get("model") or "").strip()[:200] or saved["model"],
+                              saved["format"], saved.get("baseUrl"), saved["key"])
+    return providers.connection(data)
+
+
+@app.post("/api/aiModels")
+def ai_models(body: dict = Body(...), user: User = Depends(current_user)):
+    """The models an AI key can use, straight from its provider."""
+    _admin(user, body)
+    return {"models": providers.list_models(_ai_conn(body.get("workspaceId", ""), body.get("ai")))}
 
 
 @app.post("/api/saveSettings")
@@ -679,17 +727,22 @@ def save_settings(body: dict = Body(...), user: User = Depends(current_user)):
             sec_upd["slackWebhookUrl"] = gcf.DELETE_FIELD
         upd["settings.slackConnected"] = bool(url)
     if "anthropicKey" in body:
-        key = str(body["anthropicKey"] or "").strip()
-        if key:
-            if not ai.GATEWAY and (not key.startswith("sk-ant-") or len(key) < 40):
-                raise HTTPException(400, "An Anthropic API key starts with sk-ant-. Create one at console.anthropic.com → API keys.")
-            problem = ai.check_key(key)
+        raise HTTPException(400, "Reload the page: AI keys are now added with a provider and a model.")
+    if "ai" in body:
+        if body["ai"]:
+            c = _ai_conn(ws_id, body["ai"])
+            if not c.model:
+                raise HTTPException(400, "Pick a model.")
+            problem = ai.check_key(c)
             if problem:
                 raise HTTPException(400, problem)
-            sec_upd["anthropicKey"] = key
+            sec_upd["ai"] = {"provider": c.provider, "label": c.label, "model": c.model, "format": c.format, "baseUrl": c.base_url, "key": c.key}
+            upd["settings.ai"] = {"provider": c.provider, "label": c.label, "model": c.model}
         else:
-            sec_upd["anthropicKey"] = gcf.DELETE_FIELD
-        upd["settings.ownAiKey"] = bool(key)
+            sec_upd["ai"] = gcf.DELETE_FIELD
+            upd["settings.ai"] = gcf.DELETE_FIELD
+        sec_upd["anthropicKey"] = gcf.DELETE_FIELD
+        upd["settings.ownAiKey"] = bool(body["ai"])
     if "slackSigningSecret" in body:
         val = str(body["slackSigningSecret"] or "").strip()
         if val:
@@ -765,7 +818,7 @@ def save_settings(body: dict = Body(...), user: User = Depends(current_user)):
         else:
             raise HTTPException(400, "Set a monthly cap between $1 and $100,000, or leave it empty for no cap.")
     if sec_upd:
-        secrets_ref(ws_id).set(sec_upd, merge=True)
+        save_secrets(ws_id, sec_upd)
     if upd:
         ref.update(upd)
     return {"ok": True}
@@ -781,7 +834,7 @@ def create_ask_key(body: dict = Body(...), user: User = Depends(current_user)):
     if old:
         db.collection("askKeys").document(old).delete()
     db.collection("askKeys").document(digest).set({"workspaceId": ws_id, "createdAt": now_ms()})
-    secrets_ref(ws_id).set({"askKeyHash": digest}, merge=True)
+    save_secrets(ws_id, {"askKeyHash": digest})
     return {"key": key}
 
 
@@ -863,7 +916,7 @@ async def github_webhook(request: Request):
 def cron_hourly(request: Request):
     """For hosting without a long-running process: call this every hour (e.g. Cloud Scheduler) with X-Cron-Secret."""
     secret = settings.env("CRON_SECRET")
-    if not secret or request.headers.get("x-cron-secret") != secret:
+    if not secret or not hmac.compare_digest(request.headers.get("x-cron-secret", ""), secret):
         raise HTTPException(401, "Bad cron secret.")
     return {"started": drift.run_due_checks(), "prsSynced": drift.sync_all_prs(), "reports": reports.run_due_reports()}
 

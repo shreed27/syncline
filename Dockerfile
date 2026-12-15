@@ -7,4 +7,5 @@ COPY syncline-backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY syncline-backend/app ./app
 COPY syncline-frontend/shared/plans.json ./plans.json
-CMD exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080} --proxy-headers
+# Only the host's own proxy can reach this port, so its word on who the visitor is can be trusted: rate limits need it.
+CMD exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080} --proxy-headers --forwarded-allow-ips '*'

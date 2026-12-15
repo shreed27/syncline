@@ -3,7 +3,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import settings
+from . import settings, vault
 from .firebase import db
 
 
@@ -46,7 +46,11 @@ def secrets_ref(ws_id: str):
 
 def get_secrets(ws_id: str) -> dict:
     snap = secrets_ref(ws_id).get()
-    return snap.to_dict() or {} if snap.exists else {}
+    return vault.open_all(ws_id, snap.to_dict() or {}) if snap.exists else {}
+
+
+def save_secrets(ws_id: str, data: dict) -> None:
+    secrets_ref(ws_id).set(vault.seal_all(ws_id, data), merge=True)
 
 
 WEIGHT = {"high": 6, "medium": 3, "low": 1}

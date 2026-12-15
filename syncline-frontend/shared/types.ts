@@ -23,7 +23,7 @@ export interface Workspace {
   lastRun?: { at: number; reposChecked: number; flagsFound: number; trigger: RunTrigger };
   /** When the last full baseline audit finished. */
   auditedAt?: number;
-  /** Estimated AI spend on the workspace's own Anthropic key, by month ("2026-12"). */
+  /** Estimated AI spend on the workspace's own key, by month ("2026-12"). */
   aiUsage?: Record<string, { calls: number; inputTokens: number; outputTokens: number; costUsd: number }>;
   createdAt: number;
 }
@@ -45,8 +45,10 @@ export interface WorkspaceSettings {
   timeZone: string;
   digestEmails: string[];
   slackConnected: boolean;
-  /** The workspace runs Syncline's AI on its own Anthropic API key. */
+  /** The workspace has connected its own AI key. */
   ownAiKey?: boolean;
+  /** Which provider and model it runs on. Missing for keys saved before this could be chosen. */
+  ai?: { provider: string; label: string; model: string };
   ticketsProvider?: "jira" | "linear";
   ticketsAuto: boolean;
   styleRules?: string;
@@ -88,6 +90,8 @@ export type FlagStatus = "open" | "pr_open" | "merged" | "dismissed";
 /** statement: prose that's wrong · example: a code sample that would fail · undocumented: a new feature no page covers */
 export type FlagKind = "statement" | "example" | "undocumented";
 export type DismissReason = "not_wrong" | "intentional" | "internal" | "other";
+
+export interface AgentAnswer { ok: boolean; answer: string }
 
 /** workspaces/{id}/flags/{flagId} */
 export interface Flag {
@@ -131,10 +135,12 @@ export interface Flag {
    *  the change. Automatic PRs only include high. */
   confidence?: "high" | "medium" | "low";
   /** "rule": found by reading the diff without AI; "rule-value": a changed value found the same way. */
-  source?: "ai" | "rule" | "rule-value";
+  source?: "ai" | "rule" | "rule-value" | "names" | "parser";
   checks?: { rule: boolean; grounded?: boolean | null; verified?: boolean | null };
   /** Why the second review doubted it, when it did. */
   reviewNote?: string;
+  /** A coding agent did the same small task from the page before and after the fix. Scored by text, not by the AI. */
+  agentTest?: { at: number; task?: string; model?: string; before?: AgentAnswer; after?: AgentAnswer; skipped?: string };
   /** Fix PRs for this flag that were closed without merging. */
   prClosedCount?: number;
   owner?: { name: string; email?: string; slackId?: string };

@@ -24,8 +24,9 @@ v.update(APP_URL="https://syncline.web.app/app", CORS_ORIGINS="http://localhost:
 pathlib.Path(sys.argv[1]).write_text("\n".join(f"{k}: {json.dumps(x)}" for k, x in v.items() if x) + "\n")
 PY
 
+# One instance, always on, with CPU between requests: checks run in the background from a queue, and rate limits are kept in memory.
 gcloud run deploy $SERVICE --source "$STAGE" --project $PROJECT --region $REGION \
-  --allow-unauthenticated --env-vars-file "$STAGE/env.yaml" --memory 1Gi --timeout 900 --quiet
+  --allow-unauthenticated --env-vars-file "$STAGE/env.yaml" --memory 2Gi --timeout 900 --min-instances 1 --max-instances 1 --no-cpu-throttling --quiet
 URL=$(gcloud run services describe $SERVICE --project $PROJECT --region $REGION --format 'value(status.url)')
 echo "API: $URL"
 

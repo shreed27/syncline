@@ -13,5 +13,5 @@
     "resolveJsonModule": true,
     "paths": { "@shared/*": ["./shared/*"] }
   },
-  "include": ["src", "shared", "vite.config.ts"]
+  "include": ["src", "shared", "tests", "vite.config.ts", "vitest.config.ts"]
 }

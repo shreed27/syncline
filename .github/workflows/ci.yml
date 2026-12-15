@@ -1,0 +1,64 @@
+# Every push and pull request: tests, types, build, and the accuracy eval. A drop in accuracy fails the build.
+name: ci
+on:
+  pull_request:
+  push: { branches: [main] }
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: syncline-backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip, cache-dependency-path: syncline-backend/requirements*.txt }
+      - run: pip install -r requirements-dev.txt
+      - name: Tests (offline; the live ones need credentials)
+        run: python -m pytest -q -m "not live"
+      - name: Accuracy of the rules, no AI
+        run: python -m evals.run --rules-only --no-save --min-recall 0.65 --min-precision 1
+      - name: Rules on 102 generated cases, no AI
+        run: python -m evals.run --set generated --rules-only --no-save --min-recall 0.8 --min-precision 1
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t api .
+      - name: The server starts
+        run: |
+          docker run -d --name api -p 8080:8080 api
+          for _ in $(seq 1 20); do curl -fsS localhost:8080/health && exit 0; sleep 2; done
+          docker logs api; exit 1
+  accuracy:
+    # With AI, so it costs money: on main only, and only once the EVAL_AI_KEY secret is set.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: { run: { working-directory: syncline-backend } }
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.EVAL_AI_KEY }}
+      ANTHROPIC_MODEL: ${{ vars.EVAL_MODEL }}
+      ANTHROPIC_BASE_URL: ${{ vars.EVAL_BASE_URL }}
+      AI_FORMAT: ${{ vars.EVAL_FORMAT }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.ANTHROPIC_API_KEY != ''
+      - uses: actions/setup-python@v5
+        if: env.ANTHROPIC_API_KEY != ''
+        with: { python-version: "3.13" }
+      - if: env.ANTHROPIC_API_KEY != ''
+        run: pip install -r requirements.txt && python -m evals.run --no-agent --no-save --min-recall 0.9 --min-precision 0.95
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: syncline-frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: syncline-frontend/package-lock.json }
+      - run: npm ci
+      - run: npm test
+      - run: npm run build

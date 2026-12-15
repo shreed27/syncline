@@ -11,6 +11,8 @@ Used by daily checks, PR warnings and the accuracy eval, so all three measure th
 7. Second review: an independent AI pass marks each finding correct, corrects its fix, or rejects it.
 8. Confidence: high when the rules and the review agree (or review + grounding), otherwise medium or low.
 """
+import re
+
 from . import ai, facts
 
 CHUNK_CHARS = 120_000  # per AI review; larger changes are reviewed in parts
@@ -59,6 +61,85 @@ def split_diff(diff: str, size: int = CHUNK_CHARS) -> list[str]:
     return parts or [diff]
 
 
+SOURCE_WORD = re.compile(r"[A-Za-z_][\w-]{2,}|\d[\d_.,]*\d")
+
+
+def _changed_words(diff: str) -> set[str]:
+    out: set[str] = set()
+    for ln in diff.splitlines():
+        if ln[:1] in "+-" and not ln.startswith(("+++", "---")):
+            out |= set(SOURCE_WORD.findall(ln))
+    return out
+
+
+def trim_page(text: str, words: set[str], size: int, must: list[str] = ()) -> str:
+    """The page whole when it fits, else the sections that mention what changed (and hold `must`), in page order."""
+    if len(text) <= size:
+        return text
+    secs = [s[i:i + size // 2] for s in re.split(r"(?m)^(?=#{1,4} )", text) for i in range(0, len(s), size // 2)]
+    score = lambda s: 1000 * sum(m in s for m in must if m) + len(words & set(SOURCE_WORD.findall(s)))  # noqa: E731
+    keep, used = set(), 0
+    for i in sorted(range(len(secs)), key=lambda i: -score(secs[i])):
+        if used + len(secs[i]) <= size:
+            keep.add(i)
+            used += len(secs[i])
+    out, last = [], -1
+    for i in sorted(keep):
+        if i != last + 1:
+            out.append("\n[... part of the page left out ...]\n")
+        out.append(secs[i])
+        last = i
+    return "".join(out) + ("" if last == len(secs) - 1 else "\n[... part of the page left out ...]\n")
+
+
+def _batches(texts: dict[str, str], size: int) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = [{}]
+    used = 0
+    for p, t in texts.items():
+        if out[-1] and used + len(t) > size:
+            out.append({})
+            used = 0
+        out[-1][p] = t
+        used += len(t)
+    return out
+
+
+def _find(part: str, texts: dict[str, str], **kw) -> tuple[list[dict], list[dict]]:
+    """find_flags over as many calls as the model's limits need."""
+    words = _changed_words(part)
+
+    def go(budget: int):
+        d = part[:max(2000, int(budget * 0.45))]
+        room = max(2000, int(budget * 0.4))
+        fs, ms = [], []
+        for batch in _batches({p: trim_page(t, words, room) for p, t in texts.items()}, room) if texts else [{}]:
+            tight = budget < 50_000
+            f, m = ai.find_flags(diff=d, pages=batch, **{**kw, "api_spec": kw["api_spec"][:budget // 10] if tight else kw["api_spec"],
+                                                        "all_pages": kw["all_pages"][:60] if tight else kw["all_pages"]})
+            fs += f
+            ms += m
+        return fs, ms
+    return ai.fit(go)
+
+
+def _review(repo: str, part: str, items: list[dict], docs) -> dict[int, dict]:
+    """{index in items: verdict}, in as many calls as the model's limits need."""
+    words = _changed_words(part)
+
+    def go(budget: int) -> dict[int, dict]:
+        d, room = part[:max(2000, int(budget * 0.45))], max(2000, int(budget * 0.35))
+        step = 40 if budget >= 50_000 else 4
+        out: dict[int, dict] = {}
+        for a in range(0, len(items), step):
+            group = items[a:a + step]
+            texts = {p: t for p in dict.fromkeys(f.get("docsPath", "") for f in group) if (t := docs.text(p))}
+            each = max(1500, room // max(1, len(texts)))
+            pages = {p: trim_page(t, words, each, [f.get("before") or "" for f in group if f.get("docsPath") == p]) for p, t in texts.items()}
+            out |= {a + i: v for i, v in ai.verify_flags(repo=repo, diff=d, findings=group, pages=pages).items() if 0 <= i < len(group)}
+        return out
+    return ai.fit(go)
+
+
 def _same_line(a: dict, b: dict) -> bool:
     x, y = (a.get("before") or "").strip(), (b.get("before") or "").strip()
     return a.get("docsPath") == b.get("docsPath") and bool(x) and bool(y) and (x in y or y in x)
@@ -81,6 +162,21 @@ def _confidence(f: dict) -> str:
     return "low"
 
 
+def _listed(pages: list[str], part: str, budget: int) -> list[str]:
+    """The page list, shortened to the paths closest to the change when the model can't take all of it."""
+    room = int(budget * 0.25)
+    if sum(len(p) + 1 for p in pages) <= room:
+        return pages
+    words = {w.lower() for x in _changed_words(part) | set(SOURCE_WORD.findall(part[:400])) for w in re.findall(r"[A-Za-z][a-z]{2,}", x)}
+    out, used = [], 0
+    for p in sorted(pages, key=lambda p: -len(words & set(re.findall(r"[a-z]{3,}", p.lower())))):
+        used += len(p) + 1
+        if used > room:
+            break
+        out.append(p)
+    return out
+
+
 def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_spec: str = "",
             feedback: list[str] | None = None, use_ai: bool = True, verify: bool = True) -> dict:
     """{"flags": [...], "missing": [...], "stats": {...}} for one change. Flags carry source, ruleConfirmed, grounded,
@@ -95,22 +191,27 @@ def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_s
 
     if use_ai:
         heads = page_heads(docs)
-        for part in split_diff(diff):
+        parts = split_diff(diff, min(CHUNK_CHARS, max(2000, int(ai.input_budget() * 0.45))))
+        for n, part in enumerate(parts):
             stats["parts"] += 1
-            picked = ai.pick_pages(part, messages, pages_all, repo=repo, heads=heads, facts=hint)
+            picked = ai.fit(lambda b: ai.pick_pages(part[:max(2000, int(b * 0.5))], messages[:b // 10], _listed(pages_all, part, b),
+                                                    repo=repo, heads=heads if sum(map(len, heads.values())) < b * 0.3 else {}, facts=hint[:b // 10]))
             chosen = list(dict.fromkeys(forced + picked))[:MAX_PAGES]
             texts = {p: t for p in chosen if (t := docs.text(p))}
-            f, m = ai.find_flags(repo=repo, diff=part, commit_messages=messages, pages=texts, all_pages=pages_all,
-                                 style_rules=style, api_spec=api_spec, feedback=feedback, facts=hint)
-            flags += [{**x, "source": "ai"} for x in f]
-            missing += [{**x, "kind": "undocumented", "source": "ai"} for x in m]
+            f, m = _find(part, texts, repo=repo, commit_messages=messages, all_pages=pages_all,
+                         style_rules=style, api_spec=api_spec, feedback=feedback, facts=hint)
+            flags += [{**x, "source": "ai", "part": n} for x in f]
+            missing += [{**x, "kind": "undocumented", "source": "ai", "part": n} for x in m]
         stats["picked"] = picked if stats["parts"] == 1 else None
 
     # Keep only what can be proven on the page; drop repeats.
     proven, seen = [], set()
     for f in flags:
         text = docs.text(f.get("docsPath", "")) or ""
-        b = f.get("before") or ""
+        b = facts.snap_finding(f, text)["before"]
+        if facts.historical(f.get("docsPath", "")):
+            stats["historical"] = stats.get("historical", 0) + 1  # release notes and changelogs record the past
+            continue
         if not b.strip() or b not in text or b == f.get("after") or (f["docsPath"], b) in seen:
             stats["unproven"] += 1
             continue
@@ -141,7 +242,7 @@ def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_s
             return True
         name = facts.defined_name(m.get("codeQuote") or "")
         return len(name) >= 3 and any(f.get("docsPath") == m.get("docsPath") and name in (f.get("after") or "") for f in flags)
-    missing = [m for m in missing if not covered(m)]
+    missing = [m for m in missing if not covered(m) and not facts.historical(m.get("docsPath", ""))]
     stats["duplicates"] = before_n - len(missing)
 
     for f in flags + missing:
@@ -149,11 +250,18 @@ def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_s
 
     if use_ai and verify and (flags or missing):
         items = flags + missing
-        pages = {p: t for p in dict.fromkeys(f.get("docsPath", "") for f in items) if (t := docs.text(p))}
+        # Each finding is reviewed against the part of the change it came from, not just the start of the diff.
+        for f in items:
+            if "part" not in f:
+                q = (f.get("codeQuote") or "").strip()
+                f["part"] = next((n for n, p in enumerate(parts) if q and q in p), 0)
+        verdicts: dict[int, dict] | None = {}
         try:
-            verdicts = ai.verify_flags(repo=repo, diff=diff[:CHUNK_CHARS], findings=items, pages=pages)
+            for n in sorted({f["part"] for f in items}):
+                at = [i for i, f in enumerate(items) if f["part"] == n]
+                verdicts |= {at[i]: v for i, v in _review(repo, parts[n], [items[i] for i in at], docs).items()}
         except ai.AiError:
-            verdicts = None  # keep the findings, unreviewed: confidence comes from the other checks
+            verdicts = verdicts or None  # unreviewed findings need the other checks to vouch for them, below
         if verdicts is not None:
             kept_f, kept_m = [], []
             for i, f in enumerate(items):
@@ -179,5 +287,11 @@ def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_s
             flags, missing = kept_f, kept_m
 
     for f in flags + missing:
+        f.pop("part", None)
         f["confidence"] = _confidence(f)
+    if use_ai and verify:
+        # Nothing backs these but the first AI pass: no rule, no grounding, no review. Saying nothing beats a wrong flag.
+        unbacked = [f for f in flags + missing if f["confidence"] == "low" and f.get("verified") is None]
+        stats["unbacked"] = len(unbacked)
+        flags, missing = ([f for f in fs if f not in unbacked] for fs in (flags, missing))
     return {"flags": flags, "missing": missing, "stats": stats}

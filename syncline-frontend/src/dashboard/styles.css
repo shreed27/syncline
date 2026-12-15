@@ -72,6 +72,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid rgba(20, 201, 138
 .google:hover:not(:disabled) { box-shadow: 0 6px 20px -8px rgba(255, 255, 255, .4); }
 .google:active { transform: scale(.99); }
 .google:disabled { opacity: .7; }
+.login-email { justify-self: stretch; display: grid; gap: 8px; margin-top: 6px; padding-top: 16px; border-top: 1px solid var(--line); }
+.login-email .btn { justify-content: center; }
 .login-fine { margin-top: 8px; max-width: 32ch; font-size: 12.5px; line-height: 1.5; color: var(--dim); }
 .login-fine a { color: var(--body); text-decoration: underline; text-underline-offset: 2px; }
 .login-demo { font-size: 13px; color: var(--green-2); }
@@ -331,3 +333,11 @@ code.block { display: block; padding: 8px 10px; border-radius: 8px; background: 
 .inline-form input { flex: 1; min-width: 0; }
 .waitlist-actions { display: flex; gap: 10px; margin-top: 18px; }
 }
+
+/* Connect an AI provider (Settings and Setup) */
+.obsidian-analytics-dashboard .setting-row.setting-row-full { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 14px; }
+.ai-connect { display: grid; gap: 14px; width: 100%; max-width: 440px; text-align: left; }
+.ai-field { display: grid; gap: 6px; }
+.ai-field label { font-size: 13px; color: var(--text-2, var(--body)); }
+.ai-field .input, .ai-field .select { width: 100%; max-width: none; }
+.ai-actions { display: flex; gap: 8px; }

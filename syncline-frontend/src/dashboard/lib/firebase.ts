@@ -1,5 +1,5 @@
 import { initializeApp } from "firebase/app";
-import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut } from "firebase/auth";
+import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithEmailAndPassword, signInWithPopup, signOut } from "firebase/auth";
 import { collection, doc, getFirestore, limit, onSnapshot, orderBy, query, where } from "firebase/firestore";
 import type { Flag, Repo, Run, Workspace } from "@shared/types";
 import type { Api, WithId } from "./api";
@@ -42,6 +42,9 @@ export function firebaseApi(): Api {
       onAuthStateChanged(auth, (u) => cb(u ? { uid: u.uid, name: u.displayName ?? "", email: u.email ?? "", photoURL: u.photoURL ?? undefined } : null)),
     signInWithGoogle: async () => {
       await signInWithPopup(auth, provider);
+    },
+    signInWithEmail: async (email, password) => {
+      await signInWithEmailAndPassword(auth, email, password);
     },
     signOut: () => signOut(auth),
     bootstrap: () => post<{ workspaceId: string }>("/api/bootstrap", {}),
