@@ -609,12 +609,20 @@ def _extras(style_rules: str, api_spec: str, feedback: list[str]) -> list[str]:
 
 
 def find_flags(*, repo: str, diff: str, commit_messages: str, pages: dict[str, str], all_pages: list[str] | None = None,
-               style_rules: str = "", api_spec: str = "", feedback: list[str] | None = None, facts: str = "") -> tuple[list[dict], list[dict]]:
+               style_rules: str = "", api_spec: str = "", feedback: list[str] | None = None, facts: str = "",
+               knowledge_context: str = "", api_change_context: str = "") -> tuple[list[dict], list[dict]]:
     """(wrong statements and examples, undocumented additions) for one code change."""
     parts = [f"<repository>{repo}</repository>", f"<commits>\n{commit_messages}\n</commits>", f"<diff>\n{diff}\n</diff>"]
     if facts:
         parts.append("<detected_changes>\nRenames and changed values found mechanically in the diff. Check every page that "
                      "mentions one; the list can be incomplete and a value can be internal.\n" + facts + "\n</detected_changes>")
+    if knowledge_context:
+        parts.append("<product_knowledge_graph>\nExact source-graph links for changed files: declarations and docs pages that mention those identifiers. "
+                     "Use these as page discovery hints only; they do not prove that a statement is wrong.\n"
+                     + knowledge_context[:8000] + "\n</product_knowledge_graph>")
+    if api_change_context:
+        parts.append("<semantic_api_diff>\nMechanical OpenAPI contract-change hints from oasdiff. Use these only to focus page discovery and review; they do not decide whether an operation is published or whether a docs page must change.\n"
+                     + api_change_context[:12000] + "\n</semantic_api_diff>")
     parts += _extras(style_rules, api_spec, feedback or [])
     if all_pages:
         parts.append("<all_docs_pages>\n" + "\n".join(all_pages[:400]) + "\n</all_docs_pages>")

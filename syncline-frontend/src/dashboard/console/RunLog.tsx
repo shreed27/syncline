@@ -9,6 +9,7 @@ const STEPS: { at: number; label: string }[] = [
   { at: 11, label: "Comparing the code with your docs" },
   { at: 28, label: "Checking every quote against the page" },
   { at: 42, label: "Writing the exact fixes" },
+  { at: 55, label: "Refreshing product knowledge and checking Doc Console when connected" },
 ];
 
 function useNow(on: boolean) {
@@ -29,13 +30,24 @@ export function RunSteps({ run }: { run: Run }) {
   return (
     <ol className="run-steps">
       {STEPS.map((s, i) => {
-        const state = run.error && i === current ? "error" : i < current ? "done" : i === current ? "active" : "todo";
+        const graphDone = run.stages?.knowledgeGraph === "complete";
+        const consoleDone = run.stages?.docConsole === "complete";
+        const integrationStep = i === STEPS.length - 1;
+        const state = run.error && i === current ? "error"
+          : done && integrationStep && run.stages?.knowledgeGraph === "partial" ? "warn"
+          : done && integrationStep && graphDone && (consoleDone || run.stages?.docConsole === "not_configured") ? "done"
+          : i < current ? "done" : i === current ? "active" : "todo";
+        const label = integrationStep && run.stages?.knowledgeGraph === "partial"
+          ? "Product knowledge refresh · coverage is partial"
+          : integrationStep && run.stages?.docConsole === "not_configured"
+          ? "Product knowledge refresh · Doc Console hookup pending"
+          : s.label;
         return (
           <li key={s.label} data-state={state} style={{ "--i": i } as CSSProperties}>
             <span className="run-step-ic" aria-hidden="true">
-              {state === "done" ? <CheckIcon size={12} strokeWidth={2.6} /> : state === "error" ? <CloseIcon size={12} strokeWidth={2.6} /> : null}
+              {state === "done" ? <CheckIcon size={12} strokeWidth={2.6} /> : state === "error" ? <CloseIcon size={12} strokeWidth={2.6} /> : state === "warn" ? "!" : null}
             </span>
-            {s.label}
+            {label}
           </li>
         );
       })}
@@ -47,9 +59,21 @@ export function runSummary(run: Run) {
   if (run.error) return run.error;
   if (!run.finishedAt) return null;
   const repos = `${run.reposChecked} ${run.reposChecked === 1 ? "repo" : "repos"}`;
-  return run.flagsFound
+  const result = run.flagsFound
     ? `Checked ${repos} · ${run.flagsFound} ${run.flagsFound === 1 ? "page needs" : "pages need"} a fix`
     : `Checked ${repos} · your docs match your code`;
+  const coverageLabels: Record<string, string> = {
+    semantic_parser_unavailable: "some code uses an unsupported semantic parser",
+    openapi_scan_limit: "OpenAPI scan limit reached",
+    openapi_parse_error: "some OpenAPI files could not be parsed",
+    unresolved_openapi_ref: "some OpenAPI references are unresolved",
+    markdown_block_limit: "a docs page exceeded the graph block limit",
+    markdown_page_text_limit: "a docs page exceeded the graph analysis limit",
+  };
+  const coverage = [...new Set((run.knowledgeGraphCoverage ?? []).map((x) => x.slice(x.lastIndexOf(":") + 1)))];
+  return run.stages?.knowledgeGraph === "partial"
+    ? `${result} · graph coverage partial: ${coverage.map((x) => coverageLabels[x] ?? x).join("; ") || "see run details"}`
+    : result;
 }
 
 /** Floats over the dashboard while a check runs, then shows the result for a few seconds. */

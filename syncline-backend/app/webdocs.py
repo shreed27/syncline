@@ -18,6 +18,14 @@ MAX_PAGES = 120
 SKIP_EXT = re.compile(r"\.(png|jpe?g|gif|svg|ico|webp|css|js|json|xml|pdf|zip|woff2?|mp4)$", re.I)
 
 
+class PageList(list[str]):
+    """Pages discovered from a site plus whether discovery hit one of its safety caps."""
+
+    def __init__(self, values=(), *, truncated: bool = False):
+        super().__init__(values)
+        self.truncated = truncated
+
+
 def _safe_host(host: str) -> None:
     try:
         netsafe.public_ips(host)
@@ -31,7 +39,11 @@ def fetch(url: str) -> tuple[str, str] | None:
     """(final url, body) for a public https page, or None when it isn't there."""
     for _ in range(4):  # follow up to 3 redirects, checking each hop
         u = urlparse(url)
-        if u.scheme != "https" or not u.hostname:
+        try:
+            port = u.port
+        except ValueError as exc:
+            raise HTTPException(400, "The docs site URL has an invalid port.") from exc
+        if u.scheme != "https" or not u.hostname or port not in (None, 443):
             raise HTTPException(400, "The docs site URL should start with https://")
         _safe_host(u.hostname)
         try:
@@ -39,22 +51,32 @@ def fetch(url: str) -> tuple[str, str] | None:
                 if r.is_redirect and r.headers.get("location"):
                     url = urljoin(url, r.headers["location"])
                     continue
-                if r.status_code >= 400:
+                if r.status_code in (404, 410):
                     return None
-                body = b""
+                if r.status_code >= 400:
+                    raise HTTPException(502, f"The docs site returned HTTP {r.status_code}; its graph snapshot was not refreshed.")
+                body = bytearray()
                 for chunk in r.iter_bytes():
-                    body += chunk
+                    body.extend(chunk)
                     if len(body) > MAX_BYTES:
-                        break
+                        raise HTTPException(413, "A docs page or sitemap exceeds the safe read limit.")
                 return url, body.decode(r.encoding or "utf-8", errors="replace")
-        except httpx.HTTPError:
-            return None
-    return None
+        except netsafe.UnsafeAddress as exc:
+            raise HTTPException(400, "A docs-site redirect resolved to a private address.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, "The docs site could not be read; its graph snapshot was not refreshed.") from exc
+    raise HTTPException(502, "The docs URL redirected too many times to read safely.")
 
 
 def normalize(base: str) -> str:
     base = base.strip()
-    if not re.match(r"^https://", base):
+    parsed = urlparse(base)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(400, "The docs site URL has an invalid port.") from exc
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or port not in (None, 443)):
         raise HTTPException(400, "The docs site URL should start with https://")
     return base.rstrip("/")
 
@@ -69,17 +91,19 @@ def _clean(url: str) -> str:
     return f"{u.scheme}://{u.hostname}{u.path.rstrip('/') or '/'}"
 
 
-def list_pages(base: str) -> list[str]:
+def list_pages(base: str) -> PageList:
     """Page URLs on the site under `base`, from its sitemap when it has one, otherwise from the links on its start page."""
     base = normalize(base)
     root = f"{urlparse(base).scheme}://{urlparse(base).hostname}"
     found: list[str] = []
+    truncated = False
     for sitemap in (f"{base}/sitemap.xml", f"{root}/sitemap.xml"):
         got = fetch(sitemap)
         if not got:
             continue
         locs = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", got[1])
         nested = [u for u in locs if u.endswith(".xml")]
+        truncated = truncated or len(nested) > 5
         for sub in nested[:5]:
             more = fetch(sub)
             if more:
@@ -97,7 +121,9 @@ def list_pages(base: str) -> list[str]:
         if u not in seen:
             seen.add(u)
             out.append(u)
-    return sorted(out, key=lambda u: (u.count("/"), u))[:MAX_PAGES]
+    out = sorted(out, key=lambda u: (u.count("/"), u))
+    truncated = truncated or len(out) > MAX_PAGES
+    return PageList(out[:MAX_PAGES], truncated=truncated)
 
 
 class _Text(HTMLParser):

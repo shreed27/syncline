@@ -351,6 +351,116 @@ def save_setup(body: dict = Body(...), user: User = Depends(current_user)):
     return {"ok": True}
 
 
+@app.post("/api/saveProducts")
+def save_products(body: dict = Body(...), user: User = Depends(current_user)):
+    """Configure product boundaries over already connected repos and docs sites.
+
+    This is separate from repo connection so one product can own several repos and one docs
+    repository can expose country-specific surfaces without duplicating the product itself.
+    """
+    ref, _w = _admin(user, body)
+    products = body.get("products")
+    if not isinstance(products, list) or len(products) > 100:
+        raise HTTPException(400, "Send up to 100 products.")
+    repos = {d.id: d.to_dict() or {} for d in ref.collection("repos").where("enabled", "==", True).stream()}
+    sites = {s.get("id") for s in (ref.get().to_dict() or {}).get("docsSites", [])}
+    seen: set[str] = set()
+    assigned_repos: set[str] = set()
+    cleaned = []
+    for raw in products:
+        if not isinstance(raw, dict):
+            raise HTTPException(400, "Each product needs a name and repository mapping.")
+        pid = re.sub(r"[^a-z0-9-]", "-", str(raw.get("id") or "").lower()).strip("-")[:60]
+        name = str(raw.get("name") or "").strip()[:100]
+        if not pid or not name or pid in seen:
+            raise HTTPException(400, "Product ids must be unique, and every product needs a name.")
+        seen.add(pid)
+        raw_repo_ids = raw.get("repoIds") or []
+        if not isinstance(raw_repo_ids, list):
+            raise HTTPException(400, f"{name} repository ids must be a list.")
+        repo_ids = list(dict.fromkeys(str(x) for x in raw_repo_ids))
+        if not repo_ids or any(rid not in repos for rid in repo_ids):
+            raise HTTPException(400, f"{name} must map to at least one enabled product repository.")
+        if assigned_repos.intersection(repo_ids):
+            raise HTTPException(400, "Each repository can belong to only one product.")
+        assigned_repos.update(repo_ids)
+        surfaces = raw.get("docSurfaces") or []
+        if not isinstance(surfaces, list) or not surfaces or len(surfaces) > 10:
+            raise HTTPException(400, f"{name} must map to between 1 and 10 documentation surfaces.")
+        clean_surfaces = []
+        for surface in surfaces:
+            if not isinstance(surface, dict) or str(surface.get("docsSiteId") or "") not in sites:
+                raise HTTPException(400, f"{name} references a docs site that is not configured.")
+            country = str(surface.get("country") or "shared").strip().lower()
+            if country != "shared" and not re.fullmatch(r"[a-z]{2}(-[a-z0-9]{2,8})?", country):
+                raise HTTPException(400, f"{country} is not a valid country or locale key.")
+            path_prefix = str(surface.get("pathPrefix") or "").strip().strip("/")
+            if ".." in path_prefix.split("/") or len(path_prefix) > 300:
+                raise HTTPException(400, "A docs country path must be a safe folder path under the configured docs site.")
+            if country != "shared" and not path_prefix:
+                raise HTTPException(400, f"{name} needs a docs path prefix for the {country} surface.")
+            content_scope = surface.get("contentScope", "all")
+            if content_scope not in ("all", "guides", "api_reference", "generated_api"):
+                raise HTTPException(400, "Pick a supported docs content scope.")
+            content_paths = surface.get("contentPaths") or []
+            if not isinstance(content_paths, list):
+                raise HTTPException(400, "Documentation content paths must be a list.")
+            content_paths = list(dict.fromkeys(str(x).strip().strip("/") for x in content_paths if str(x).strip()))[:30]
+            if any(".." in x.split("/") or len(x) > 300 for x in content_paths):
+                raise HTTPException(400, "A content path must be a safe folder path.")
+            if content_scope != "all" and not content_paths:
+                raise HTTPException(400, f"{name} needs explicit content paths for the {content_scope} scope.")
+            visibility = surface.get("apiVisibility", {}) or {}
+            if not isinstance(visibility, dict):
+                raise HTTPException(400, "API visibility settings must be an object.")
+            mode = visibility.get("mode", "review_required")
+            if mode not in ("allowlist", "denylist", "review_required"):
+                raise HTTPException(400, "API visibility mode must be allowlist, denylist, or review_required.")
+            def values(field: str, limit: int, count: int) -> list[str]:
+                value = visibility.get(field) or []
+                if not isinstance(value, list):
+                    raise HTTPException(400, f"{field} must be a list.")
+                return list(dict.fromkeys(str(x).strip()[:limit] for x in value if str(x).strip()))[:count]
+            clean_surfaces.append({
+                "docsSiteId": str(surface["docsSiteId"]), "country": country,
+                "pathPrefix": path_prefix, "contentPaths": content_paths,
+                "contentScope": content_scope,
+                "apiVisibility": {"mode": mode,
+                                  "includeTags": values("includeTags", 80, 50),
+                                  "excludeTags": values("excludeTags", 80, 50),
+                                  "includePaths": values("includePaths", 200, 100),
+                                  "excludePaths": values("excludePaths", 200, 100)},
+            })
+        scoped_surfaces = clean_surfaces
+        for i, left in enumerate(scoped_surfaces):
+            for right in scoped_surfaces[i + 1:]:
+                if left["docsSiteId"] != right["docsSiteId"]:
+                    continue
+                a, b = left["pathPrefix"], right["pathPrefix"]
+                overlap = not a or not b or a == b or a.startswith(b + "/") or b.startswith(a + "/")
+                same_country = left["country"] == right["country"]
+                shared_fallback = ((left["country"] == "shared" and not a and left["contentScope"] == "all" and not left["contentPaths"])
+                                   or (right["country"] == "shared" and not b and right["contentScope"] == "all" and not right["contentPaths"]))
+                same_content = left["contentScope"] == "all" or right["contentScope"] == "all" or any(
+                    x == y or x.startswith(y + "/") or y.startswith(x + "/")
+                    for x in left["contentPaths"] for y in right["contentPaths"]
+                )
+                if overlap and not (shared_fallback and not same_country) and (not same_country or same_content):
+                    raise HTTPException(400, f"{name} has overlapping country docs folders: {a} and {b}.")
+        cleaned.append({"id": pid, "name": name, "repoIds": repo_ids, "docSurfaces": clean_surfaces,
+                        "enabled": bool(raw.get("enabled", True)), "updatedAt": now_ms()})
+
+    batch = db.batch()
+    collection = ref.collection("products")
+    for item in cleaned:
+        batch.set(collection.document(item["id"]), item)
+    for old in collection.stream():
+        if old.id not in seen:
+            batch.update(old.reference, {"enabled": False, "updatedAt": now_ms()})
+    batch.commit()
+    return {"ok": True, "products": len(cleaned)}
+
+
 # ---------- Checks and flags ----------
 
 @app.post("/api/runNow")

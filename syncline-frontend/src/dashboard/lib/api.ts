@@ -1,4 +1,4 @@
-import type { Flag, Repo, Run, Workspace } from "@shared/types";
+import type { Flag, Product, Repo, Run, Workspace } from "@shared/types";
 
 export interface AppUser {
   uid: string;
@@ -23,6 +23,7 @@ export interface Api {
   bootstrap(): Promise<{ workspaceId: string }>;
   watchWorkspace(id: string, cb: (w: Workspace | null) => void): Unsub;
   watchRepos(id: string, cb: (r: WithId<Repo>[]) => void): Unsub;
+  watchProducts(id: string, cb: (p: Product[]) => void): Unsub;
   watchFlags(id: string, cb: (f: WithId<Flag>[]) => void): Unsub;
   watchRuns(id: string, cb: (r: WithId<Run>[]) => void): Unsub;
   call<T = unknown>(name: string, data: Record<string, unknown>): Promise<T>;

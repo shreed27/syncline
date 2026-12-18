@@ -1,3 +1,7 @@
+## Syncline repository context
+
+Before working in this repository, read [`MEMORY.md`](MEMORY.md). It is the current source of truth for Syncline’s product flow, Doc Console integration decisions, implementation state and open risks. `WORKING_LOG.md` is historical; `docconsoleapp.md` contains useful service notes but its original separate-scan integration plan is superseded. Preserve the single-product decision: Syncline is the user-facing product, with Doc Console called behind its UI/backend in the same check and release flow.
+
 <!-- BEGIN AWS Agent Toolkit rules -->
 # AWS Guidance for the new AWS experience
 

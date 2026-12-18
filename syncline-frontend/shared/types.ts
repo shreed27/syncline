@@ -39,6 +39,35 @@ export interface DocsSite {
   baseUrl?: string;
 }
 
+/** A product can span multiple implementation repositories and multiple docs surfaces. */
+export interface Product {
+  id: string;
+  name: string;
+  repoIds: string[];
+  docSurfaces: ProductDocSurface[];
+  enabled: boolean;
+  updatedAt: number;
+}
+
+export interface ProductDocSurface {
+  docsSiteId: string;
+  /** ISO country/locale key, or shared when the source has no regional split. */
+  country: string;
+  /** Folder below the configured docs-site path; required to map a regional tree deterministically. */
+  pathPrefix?: string;
+  /** Explicit doc-page folders for this surface; used to avoid guessing which content is API reference. */
+  contentPaths?: string[];
+  contentScope: "all" | "guides" | "api_reference" | "generated_api";
+  /** Deterministic visibility policy; AI findings cannot make an excluded API public. */
+  apiVisibility: {
+    mode: "allowlist" | "denylist" | "review_required";
+    includeTags: string[];
+    excludeTags: string[];
+    includePaths: string[];
+    excludePaths: string[];
+  };
+}
+
 export interface WorkspaceSettings {
   /** Hour of day (0-23) in the workspace time zone for the daily check. */
   checkHour: number;
@@ -96,6 +125,10 @@ export interface AgentAnswer { ok: boolean; answer: string }
 /** workspaces/{id}/flags/{flagId} */
 export interface Flag {
   kind?: FlagKind;
+  /** Set when the watched repo is mapped into a configured product. */
+  productId?: string;
+  country?: string;
+  contentScope?: ProductDocSurface["contentScope"];
   repoId: string;
   repo: string;
   commitSha: string;
@@ -161,6 +194,13 @@ export interface Run {
   reposChecked: number;
   flagsFound: number;
   error?: string;
+  stages?: {
+    syncline?: "queued" | "running" | "complete" | "partial" | "disabled" | "skipped";
+    knowledgeGraph?: "queued" | "running" | "complete" | "partial" | "disabled" | "skipped";
+    docConsole?: "queued" | "running" | "complete" | "partial" | "disabled" | "skipped" | "not_configured";
+  };
+  /** Explicit graph limits/parser gaps, such as unresolved OpenAPI refs or unsupported source languages. */
+  knowledgeGraphCoverage?: string[];
 }
 
 /** users/{uid} */

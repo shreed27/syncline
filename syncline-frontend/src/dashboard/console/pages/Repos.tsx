@@ -1,5 +1,6 @@
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { FEATURE_LABEL, PLANS, planFor, type Feature } from "@shared/plans";
+import type { Product } from "@shared/types";
 import type { Repo } from "@shared/types";
 import type { WithId } from "../../lib/api";
 import { useAction, useStore, go } from "../../lib/store";
@@ -38,6 +39,8 @@ export function ReposPage() {
         </div>
         <button type="button" className="btn press" onClick={() => go("edit-repos")}>Change repos</button>
       </header>
+
+      <ProductSetup />
 
       <div className="toolbar enter" style={{ "--i": 2 } as CSSProperties}>
         <label className="search">
@@ -81,6 +84,93 @@ export function ReposPage() {
         </ul>
       </section>
     </div>
+  );
+}
+
+function ProductSetup() {
+  const { w, repos, products } = useStore();
+  const { run, busy, error } = useAction();
+  const [name, setName] = useState("");
+  const [repoIds, setRepoIds] = useState<string[]>([]);
+  const [docsSiteId, setDocsSiteId] = useState("");
+  const [country, setCountry] = useState("shared");
+  const [pathPrefix, setPathPrefix] = useState("");
+  const [contentScope, setContentScope] = useState<Product["docSurfaces"][number]["contentScope"]>("all");
+  const [contentPaths, setContentPaths] = useState("");
+  const [apiMode, setApiMode] = useState<Product["docSurfaces"][number]["apiVisibility"]["mode"]>("review_required");
+  const [includePaths, setIncludePaths] = useState("");
+  const [excludePaths, setExcludePaths] = useState("");
+  const [includeTags, setIncludeTags] = useState("");
+  const [excludeTags, setExcludeTags] = useState("");
+  if (!w) return null;
+  const assigned = new Set(products.filter((p) => p.enabled).flatMap((p) => p.repoIds));
+  const productId = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
+  const existingProduct = products.find((p) => p.id === productId && p.enabled);
+  const toggleRepo = (id: string) => setRepoIds((ids) => ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]);
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    const cleanName = name.trim();
+    const id = productId;
+    if (!id || (!existingProduct && !repoIds.length) || !docsSiteId) return;
+    const product: Product = {
+      id, name: cleanName, repoIds: existingProduct?.repoIds ?? repoIds, enabled: true, updatedAt: Date.now(),
+      docSurfaces: [{
+        docsSiteId, country: country.trim().toLowerCase() || "shared", pathPrefix: pathPrefix.trim().replace(/^\/+|\/+$/g, ""),
+        contentScope, contentPaths: contentPaths.split(",").map((x) => x.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean),
+        apiVisibility: {
+          mode: apiMode,
+          includeTags: includeTags.split(",").map((x) => x.trim()).filter(Boolean),
+          excludeTags: excludeTags.split(",").map((x) => x.trim()).filter(Boolean),
+          includePaths: includePaths.split(",").map((x) => x.trim()).filter(Boolean),
+          excludePaths: excludePaths.split(",").map((x) => x.trim()).filter(Boolean),
+        },
+      }],
+    };
+    const nextProducts = existingProduct
+      ? products.map((p) => p.id === id ? { ...p, name: cleanName, updatedAt: Date.now(), docSurfaces: [...p.docSurfaces, ...product.docSurfaces] } : p)
+      : [...products, product];
+    if ((await run("saveProducts", { products: nextProducts })) !== undefined) {
+      setName(""); setRepoIds([]); setIncludePaths(""); setExcludePaths(""); setIncludeTags(""); setExcludeTags(""); setPathPrefix(""); setContentPaths("");
+    }
+  };
+
+  return (
+    <section className="block enter" style={{ "--i": 1.5 } as CSSProperties}>
+      <div className="block-head"><h2 className="block-title">Product knowledge base</h2><span className="block-count">{products.filter((p) => p.enabled).length} configured</span></div>
+      <p className="muted">Group implementation repos under a product and record its country, docs scope and API visibility rules. These boundaries are ready for the integrated Doc Console check.</p>
+      <p className="muted">API allow/deny rules are stored as policy; they take effect when the Doc Console handlers are connected.</p>
+      {products.filter((p) => p.enabled).map((p) => (
+        <p className="site-row" key={p.id}><b>{p.name}</b><span className="site-meta">{p.repoIds.length} repos · {p.docSurfaces.map((s) => `${s.country}${s.pathPrefix ? ` (${s.pathPrefix})` : ""} / ${s.contentScope}`).join(", ")}</span></p>
+      ))}
+      {repos.length > 0 && w.docsSites.length > 0 && (
+        <form className="product-form" onSubmit={save}>
+          <input className="input" value={name} placeholder="Product name (for example, Subscriptions)" onChange={(e) => setName(e.target.value)} aria-label="Product name" maxLength={100} />
+          <select className="select" value={docsSiteId} onChange={(e) => setDocsSiteId(e.target.value)} aria-label="Documentation site">
+            <option value="">Choose docs site</option>
+            {w.docsSites.map((site) => <option key={site.id} value={site.id}>{site.repo || site.baseUrl || site.id}</option>)}
+          </select>
+          <input className="input" value={country} placeholder="Country/locale or shared" onChange={(e) => setCountry(e.target.value)} aria-label="Country or locale" />
+          <input className="input" value={pathPrefix} placeholder="Docs folder for this country (e.g. sg)" onChange={(e) => setPathPrefix(e.target.value)} aria-label="Country documentation folder" />
+          <select className="select" value={contentScope} onChange={(e) => setContentScope(e.target.value as typeof contentScope)} aria-label="Documentation content scope">
+            <option value="all">All documentation</option><option value="guides">Guides</option><option value="api_reference">API reference</option><option value="generated_api">Generated API docs</option>
+          </select>
+          <input className="input" value={contentPaths} placeholder="Docs folders in this scope (comma separated)" onChange={(e) => setContentPaths(e.target.value)} aria-label="Documentation content folders" />
+          <select className="select" value={apiMode} onChange={(e) => setApiMode(e.target.value as typeof apiMode)} aria-label="API visibility policy">
+            <option value="review_required">API visibility requires review</option><option value="allowlist">Only allowlisted APIs</option><option value="denylist">Exclude denylisted APIs</option>
+          </select>
+          <input className="input" value={includePaths} placeholder="Allowed API paths (comma separated)" onChange={(e) => setIncludePaths(e.target.value)} aria-label="Allowed API paths" />
+          <input className="input" value={excludePaths} placeholder="Excluded API paths (comma separated)" onChange={(e) => setExcludePaths(e.target.value)} aria-label="Excluded API paths" />
+          <input className="input" value={includeTags} placeholder="Allowed API tags (comma separated)" onChange={(e) => setIncludeTags(e.target.value)} aria-label="Allowed API tags" />
+          <input className="input" value={excludeTags} placeholder="Excluded API tags (comma separated)" onChange={(e) => setExcludeTags(e.target.value)} aria-label="Excluded API tags" />
+          <fieldset className="product-repos" aria-label="Product repositories">
+            <legend>Repositories</legend>
+            {repos.map((repo) => <label key={repo.id} className="chip-btn"><input type="checkbox" checked={repoIds.includes(repo.id)} disabled={assigned.has(repo.id)} onChange={() => toggleRepo(repo.id)} /> {repo.fullName}{assigned.has(repo.id) ? " · assigned" : ""}</label>)}
+          </fieldset>
+          <button type="submit" className="btn btn-primary press" disabled={Boolean(busy) || !name.trim() || (!existingProduct && !repoIds.length) || !docsSiteId}>{busy ? "Saving…" : existingProduct ? "Add docs surface" : "Add product"}</button>
+          {error && <p className="form-error" role="alert">{error}</p>}
+        </form>
+      )}
+    </section>
   );
 }
 

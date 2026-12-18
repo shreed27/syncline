@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Flag, Repo, Run, Workspace } from "@shared/types";
+import type { Flag, Product, Repo, Run, Workspace } from "@shared/types";
 import { can, type Feature } from "@shared/plans";
 import { getApi, type Api, type AppUser, type WithId } from "./api";
 
@@ -9,6 +9,7 @@ interface State {
   workspaceId: string | null;
   w: Workspace | null;
   repos: WithId<Repo>[];
+  products: Product[];
   flags: WithId<Flag>[];
   runs: WithId<Run>[];
   has: (f: Feature) => boolean;
@@ -25,6 +26,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [w, setW] = useState<Workspace | null>(null);
   const [repos, setRepos] = useState<WithId<Repo>[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
   const [flags, setFlags] = useState<WithId<Flag>[]>([]);
   const [runs, setRuns] = useState<WithId<Run>[]>([]);
   const [serverDown, setServerDown] = useState(false);
@@ -51,13 +53,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!api || !workspaceId) return;
-    const offs = [api.watchWorkspace(workspaceId, setW), api.watchRepos(workspaceId, setRepos), api.watchFlags(workspaceId, setFlags), api.watchRuns(workspaceId, setRuns)];
+    const offs = [api.watchWorkspace(workspaceId, setW), api.watchRepos(workspaceId, setRepos), api.watchProducts(workspaceId, setProducts), api.watchFlags(workspaceId, setFlags), api.watchRuns(workspaceId, setRuns)];
     return () => offs.forEach((o) => o());
   }, [api, workspaceId]);
 
   const has = (f: Feature) => Boolean(w && (w.planStatus === "active" || w.plan === "enterprise") && can(w.plan, f));
 
-  return <Ctx.Provider value={{ api, user, workspaceId, w, repos, flags, runs, has, serverDown, retry: () => setAttempt((n) => n + 1) }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ api, user, workspaceId, w, repos, products, flags, runs, has, serverDown, retry: () => setAttempt((n) => n + 1) }}>{children}</Ctx.Provider>;
 }
 
 export function useStore() {

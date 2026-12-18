@@ -58,11 +58,31 @@ class Snapshot:
     def from_tarball(cls, repo: str, tar_path: Path) -> "Snapshot":
         root = Path(tempfile.mkdtemp(prefix="syncline-"))
         complete, total, count = True, 0, 0
+        archive_roots: set[str] = set()
+        paths_seen: set[str] = set()
+        folded_paths: set[str] = set()
         try:
             with tarfile.open(tar_path, "r|gz") as tar:
                 for m in tar:
-                    parts = PurePosixPath(m.name).parts[1:]  # GitHub wraps everything in one folder
-                    if not m.isfile() or not parts or ".." in parts or BINARY.search(m.name):
+                    if m.issym() or m.islnk():
+                        complete = False  # don't follow repository links; the graph must not claim a full snapshot
+                        continue
+                    if not m.isfile():
+                        continue
+                    raw_parts = PurePosixPath(m.name).parts
+                    if ".." in raw_parts or (raw_parts and raw_parts[0] == "/"):
+                        complete = False
+                        continue
+                    if len(raw_parts) < 2:
+                        complete = False
+                        continue
+                    archive_roots.add(raw_parts[0])
+                    if len(archive_roots) > 1:
+                        complete = False
+                    parts = raw_parts[1:]  # GitHub wraps everything in one folder
+                    if not parts or BINARY.search(m.name):
+                        if ".." in parts:
+                            complete = False
                         continue  # links and devices are never unpacked
                     if m.size > MAX_FILE:
                         complete = False
@@ -73,9 +93,17 @@ class Snapshot:
                         break
                     dest = root.joinpath(*parts)
                     if root not in dest.parents:
+                        complete = False
                         continue
+                    rel = PurePosixPath(*parts).as_posix()
+                    if rel in paths_seen or rel.casefold() in folded_paths:
+                        complete = False
+                        continue
+                    paths_seen.add(rel)
+                    folded_paths.add(rel.casefold())
                     src = tar.extractfile(m)
                     if src is None:
+                        complete = False
                         continue
                     try:
                         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -91,18 +119,32 @@ class Snapshot:
         return snap
 
     def _index(self) -> None:
-        for dp, dn, fns in os.walk(self.root):
+        def unreadable(_error: OSError) -> None:
+            self.complete = False
+
+        for dp, dn, fns in os.walk(self.root, onerror=unreadable):
             dn[:] = sorted(d for d in dn if d not in (".git", "node_modules", ".venv"))
+            if any(Path(dp, d).is_symlink() for d in dn):
+                self.complete = False
             for fn in sorted(fns):
                 full = Path(dp, fn)
                 rel = full.relative_to(self.root).as_posix()
-                if BINARY.search(fn) or full.is_symlink():
+                if BINARY.search(fn):
                     continue
-                if full.stat().st_size > MAX_FILE:
+                if full.is_symlink():
+                    self.complete = False
+                    continue
+                try:
+                    size = full.stat().st_size
+                except OSError:
+                    self.complete = False
+                    continue
+                if size > MAX_FILE:
                     self.complete = False
                     continue
                 t = full.read_text(errors="replace")
                 if "\0" in t[:2000]:
+                    self.complete = False
                     continue
                 if DOC_FILE.search(rel):
                     self.docs[rel] = t

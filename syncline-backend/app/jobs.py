@@ -41,16 +41,21 @@ def _ref(key: str):
     return db.collection(COLLECTION).document(key.replace("/", "_"))
 
 
-def enqueue(key: str, kind: str, payload: dict, again: bool = False) -> bool:
-    """Add a job. False when one with this key is already waiting or running; `again` then runs it once more after."""
+def enqueue(key: str, kind: str, payload: dict, again: bool = False,
+            combine: Callable[[dict, dict], dict] | None = None) -> bool:
+    """Add a job. False when one with this key is already waiting or running; `again` then runs it once more after.
+    `combine(old, new)` folds the new payload into one already waiting (or into the run-after), so nothing asked for is lost."""
     ref = _ref(key)
 
     @gcf.transactional
     def run(tx) -> bool:
         cur = ref.get(transaction=tx)
         if cur.exists:
-            if again and cur.to_dict().get("status") == "running":
-                tx.update(ref, {"again": payload})
+            j = cur.to_dict()
+            if j.get("status") == "queued" and combine:
+                tx.update(ref, {"payload": combine(j["payload"], payload)})
+            elif again and j.get("status") == "running":
+                tx.update(ref, {"again": combine(j["again"], payload) if combine and j.get("again") else payload})
             return False
         tx.set(ref, {"kind": kind, "payload": payload, "status": "queued", "attempts": 0, "queuedAt": now_ms(), "notBefore": 0})
         return True

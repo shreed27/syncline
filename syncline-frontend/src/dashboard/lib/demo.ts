@@ -1,7 +1,7 @@
 // In-memory backend used when no Firebase config is present, so the app can be
 // previewed end to end. All data belongs to a made-up company, "Acme Pay".
 import { AI_PROVIDERS } from "@shared/ai";
-import type { Flag, Repo, Run, Workspace } from "@shared/types";
+import type { Flag, Product, Repo, Run, Workspace } from "@shared/types";
 import { PLANS, can, type PlanId } from "@shared/plans";
 import type { Api, AppUser, WithId } from "./api";
 
@@ -193,11 +193,14 @@ export function demoApi(auth?: Api): Api {
   const userL = new Set<(u: AppUser | null) => void>();
   const wsL = new Set<(w: Workspace | null) => void>();
   const repoL = new Set<(r: WithId<Repo>[]) => void>();
+  let products: Product[] = [];
+  const productL = new Set<(p: Product[]) => void>();
   const flagL = new Set<(f: WithId<Flag>[]) => void>();
   const runL = new Set<(r: WithId<Run>[]) => void>();
   const emit = () => {
     wsL.forEach((cb) => cb({ ...w }));
     repoL.forEach((cb) => cb(repos.filter((r) => r.enabled)));
+    productL.forEach((cb) => cb(products));
     flagL.forEach((cb) => cb([...flags].sort((a, b) => b.createdAt - a.createdAt)));
     runL.forEach((cb) => cb([...runs]));
   };
@@ -250,6 +253,7 @@ export function demoApi(auth?: Api): Api {
     bootstrap: async () => ({ workspaceId: "demo-ws" }),
     watchWorkspace: (_id, cb) => sub(wsL, cb),
     watchRepos: (_id, cb) => sub(repoL, cb),
+    watchProducts: (_id, cb) => sub(productL, cb),
     watchFlags: (_id, cb) => sub(flagL, cb),
     watchRuns: (_id, cb) => sub(runL, cb),
 
@@ -308,6 +312,9 @@ export function demoApi(auth?: Api): Api {
           for (const r of chosen) if (!repos.some((x) => x.id === r.id)) repos.push({ ...r, enabled: true, openFlags: 0 });
           break;
         }
+        case "saveProducts":
+          products = d.products as unknown as Product[];
+          break;
         case "runNow": {
           need("dailyCheck");
           const trigger = d.mode === "audit" ? "audit" : "manual";

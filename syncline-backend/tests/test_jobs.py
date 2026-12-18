@@ -67,3 +67,11 @@ def test_shutdown_hands_the_job_back_and_a_merge_during_a_run_is_run_after(queue
     finish.set()
     t.join()
     assert j["status"] == "queued" and j["attempts"] == 0 and doc("a")["status"] == "queued"  # the old process no longer touches it
+
+
+def test_asks_for_a_waiting_job_are_combined_not_dropped(queue):
+    """Merges in two repos while a check waits: both repos get checked, not just the first."""
+    both = lambda a, b: {"x": a["x"] + b["x"]}
+    assert jobs.enqueue("a", "t", {"x": [1]}, combine=both)
+    assert not jobs.enqueue("a", "t", {"x": [2]}, again=True, combine=both)
+    assert doc("a")["payload"] == {"x": [1, 2]}

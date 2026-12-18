@@ -115,6 +115,7 @@ def _find(part: str, texts: dict[str, str], **kw) -> tuple[list[dict], list[dict
         for batch in _batches({p: trim_page(t, words, room) for p, t in texts.items()}, room) if texts else [{}]:
             tight = budget < 50_000
             f, m = ai.find_flags(diff=d, pages=batch, **{**kw, "api_spec": kw["api_spec"][:budget // 10] if tight else kw["api_spec"],
+                                                        "api_change_context": kw.get("api_change_context", "")[:budget // 8] if tight else kw.get("api_change_context", ""),
                                                         "all_pages": kw["all_pages"][:60] if tight else kw["all_pages"]})
             fs += f
             ms += m
@@ -177,8 +178,8 @@ def _listed(pages: list[str], part: str, budget: int) -> list[str]:
     return out
 
 
-def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_spec: str = "",
-            feedback: list[str] | None = None, use_ai: bool = True, verify: bool = True) -> dict:
+def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_spec: str = "", knowledge_context: str = "",
+            api_change_context: str = "", feedback: list[str] | None = None, use_ai: bool = True, verify: bool = True) -> dict:
     """{"flags": [...], "missing": [...], "stats": {...}} for one change. Flags carry source, ruleConfirmed, grounded,
     verified and confidence. With use_ai=False only the rules run (free, used to test the rules on their own)."""
     fx = facts.extract(diff)
@@ -199,7 +200,8 @@ def analyze(*, repo: str, diff: str, messages: str, docs, style: str = "", api_s
             chosen = list(dict.fromkeys(forced + picked))[:MAX_PAGES]
             texts = {p: t for p in chosen if (t := docs.text(p))}
             f, m = _find(part, texts, repo=repo, commit_messages=messages, all_pages=pages_all,
-                         style_rules=style, api_spec=api_spec, feedback=feedback, facts=hint)
+                         style_rules=style, api_spec=api_spec, feedback=feedback, facts=hint,
+                         knowledge_context=knowledge_context[:8000], api_change_context=api_change_context[:12000])
             flags += [{**x, "source": "ai", "part": n} for x in f]
             missing += [{**x, "kind": "undocumented", "source": "ai", "part": n} for x in m]
         stats["picked"] = picked if stats["parts"] == 1 else None

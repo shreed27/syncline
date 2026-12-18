@@ -212,7 +212,7 @@ def test_full_audit_downloads_indexes_and_keeps_progress(ws, with_key, page, mon
     from app.codeindex import CodeIndex
     opened = []
     monkeypatch.setattr(audit.Auditor, "pages", lambda self: (opened.append(self.index), [path])[1])
-    monkeypatch.setattr(audit, "missing_passages", lambda t, ix: [])
+    monkeypatch.setattr(audit, "missing_passages", lambda t, ix, **kwargs: [])
 
     def check_page(self, p):
         yield {"kind": "statement", "docsPath": p, "title": "t", "reason": "r", "severity": "low", "before": line, "after": line + "!", "codeFile": "",

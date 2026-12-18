@@ -211,6 +211,12 @@ html:has(.syncline-console), body:has(.syncline-console) { margin: 0; height: 10
 .obsidian-analytics-dashboard .owner-btn:hover { background: rgb(var(--ad-ink) / 0.06); }
 .obsidian-analytics-dashboard .owner-form { display: flex; gap: 6px; align-items: center; }
 .obsidian-analytics-dashboard .owner-form .input { height: 26px; width: 160px; }
+.obsidian-analytics-dashboard .product-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 14px; }
+.obsidian-analytics-dashboard .product-form .input,
+.obsidian-analytics-dashboard .product-form .select { width: 100%; min-width: 0; height: 36px; }
+.obsidian-analytics-dashboard .product-repos { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; border: 1px solid rgb(var(--ad-ink) / 0.1); border-radius: 10px; padding: 10px; }
+.obsidian-analytics-dashboard .product-repos legend { padding: 0 5px; color: rgb(var(--ad-ink) / 0.65); font-size: 12px; }
+.obsidian-analytics-dashboard .product-form > .btn { justify-self: start; }
 
 .obsidian-analytics-dashboard .site-list { display: grid; list-style: none; }
 .obsidian-analytics-dashboard .site-row { display: flex; align-items: center; gap: 12px; padding: 11px 0; }
@@ -435,6 +441,7 @@ html:has(.syncline-console), body:has(.syncline-console) { margin: 0; height: 10
 }
 .obsidian-analytics-dashboard .run-steps li[data-state="done"] .run-step-ic { opacity: 1; color: #fff; background: #22c55e; box-shadow: none; animation: syn-pop 260ms ease both; }
 .obsidian-analytics-dashboard .run-steps li[data-state="error"] .run-step-ic { opacity: 1; color: #fff; background: #ef4444; box-shadow: none; }
+.obsidian-analytics-dashboard .run-steps li[data-state="warn"] .run-step-ic { opacity: 1; color: #111827; background: #fbbf24; box-shadow: none; }
 .obsidian-analytics-dashboard .run-steps li[data-state="active"] .run-step-ic { opacity: 1; box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 25%, transparent); }
 .obsidian-analytics-dashboard .run-steps li[data-state="active"] .run-step-ic::after {
   content: ""; position: absolute; inset: 0; border-radius: 50%; border: 2px solid transparent; border-top-color: var(--accent); animation: syn-spin 800ms linear infinite;

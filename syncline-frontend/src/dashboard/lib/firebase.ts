@@ -1,7 +1,7 @@
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithEmailAndPassword, signInWithPopup, signOut } from "firebase/auth";
 import { collection, doc, getFirestore, limit, onSnapshot, orderBy, query, where } from "firebase/firestore";
-import type { Flag, Repo, Run, Workspace } from "@shared/types";
+import type { Flag, Product, Repo, Run, Workspace } from "@shared/types";
 import type { Api, WithId } from "./api";
 
 export function firebaseApi(): Api {
@@ -50,6 +50,7 @@ export function firebaseApi(): Api {
     bootstrap: () => post<{ workspaceId: string }>("/api/bootstrap", {}),
     watchWorkspace: (id, cb) => onSnapshot(doc(db, "workspaces", id), (s) => cb(s.exists() ? (s.data() as Workspace) : null)),
     watchRepos: (id, cb) => onSnapshot(query(collection(db, "workspaces", id, "repos"), where("enabled", "==", true)), (s) => cb(list<Repo>(s))),
+    watchProducts: (id, cb) => onSnapshot(query(collection(db, "workspaces", id, "products"), where("enabled", "==", true)), (s) => cb(list<Product>(s))),
     watchFlags: (id, cb) => onSnapshot(query(collection(db, "workspaces", id, "flags"), orderBy("createdAt", "desc"), limit(300)), (s) => cb(list<Flag>(s))),
     watchRuns: (id, cb) => onSnapshot(query(collection(db, "workspaces", id, "runs"), orderBy("startedAt", "desc"), limit(20)), (s) => cb(list<Run>(s))),
     call: (name, data) => post(`/api/${name}`, data),

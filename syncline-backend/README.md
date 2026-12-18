@@ -45,6 +45,73 @@ For each watched repo: diff since the last checked commit (the last 14 days on t
 
 Runs: daily at each workspace's hour (built-in scheduler or `/cron/hourly`), on every push to a watched repo's default branch (Team and up), and from Run now.
 
+### Product knowledge and the integrated docs pipeline
+
+Products are first-class workspace records at `workspaces/{workspaceId}/products/{productId}`. Configure them with
+`POST /api/saveProducts`: each product maps one or more enabled product repository ids to one or more existing docs
+sites, with country/locale, content-scope and explicit API visibility policy fields. A repository can belong to only
+one product. The catalog is optional during the existing single-product setup and can be populated after the GitHub
+repositories and docs sites are connected.
+
+When `NEO4J_URI`, `NEO4J_USERNAME` and `NEO4J_PASSWORD` are set, the ordinary Syncline check writes commit-pinned
+product code, symbols, product-repo Markdown and vendor-repo Markdown snapshots into Neo4j. Deterministic keys make
+retries idempotent; a successful new snapshot replaces the previous snapshot for that source. Run documents expose
+`stages.syncline`, `stages.knowledgeGraph` and `stages.docConsole`, so the UI can present all work as one run. The graph
+stores file paths, symbol names, content hashes and source commit provenance, not raw source text. Without Neo4j
+settings, checks run as they do today and the graph stage is marked disabled. The graph relates source files to
+declared symbols and docs pages to symbol names they mention; these relationships come from exact parsed identifiers,
+not model-generated edges. On later merge checks, Syncline retrieves the prior graph links for changed file paths and
+passes them to page discovery as hints. The existing quote, grounding and review rules still decide whether a flag is
+saved. A full audit can build the initial graph even when no AI key is connected.
+
+The graph has separate workspace/product/repository/snapshot boundaries. A source snapshot is identified by its
+commit, source kind, country and configured content scope. Writes are sent in batches of 250, and a snapshot is
+published only after its records have been written. Incomplete archive reads, missing docs pages, oversized
+published-docs inputs and rejected source scopes leave the last complete snapshot available. Repeated checks of the
+same completed revision reuse it. Removed country/content scopes are pruned only after replacement scopes finish.
+
+The base extractor records code-file hashes and paths, parsed function/type/method/value names and signatures for the
+existing Python, JavaScript, TypeScript and Go symbol parsers, and exact identifier mentions in Markdown pages. An
+optional SCIP adapter ingests commit-pinned `scip print --json` artifacts from `SCIP_INDEX_ROOT`, adding exact symbol
+identities and reference links when a CI indexer is available. Artifact paths are keyed by owner, repo and full commit
+SHA; invalid/out-of-repo paths and indexes over 50 MB are rejected. No indexer is run inside Syncline. Markdown is
+also split into line-addressable prose, table, code-example and frontmatter blocks. Those block nodes keep
+line ranges, section headings, content hashes and identifier links, so Syncline can point page discovery to a cited
+location without storing the prose. A code change can use those pointers only after Syncline checks the referenced
+page and line against the current docs source; stale or deleted citations are dropped. The graph also reports
+coverage gaps such as unsupported language parsers, OpenAPI parse/scan limits, unresolved `$ref`s and pages that
+exceed the block limit. A completed snapshot can therefore have partial semantic coverage, which is shown as a
+partial knowledge-graph stage instead of a silent pass. It does not retain raw code or Markdown text. The OpenAPI extractor recognizes
+OpenAPI 3 and Swagger 2 JSON/YAML files,
+records operations, schemas, tags, parameters, responses and security schemes, and resolves local `$ref`s without
+making network requests. Unrecognized source languages still get file/hash and lexical identifier records; they do
+not yet get language-specific call graphs or typed relationships. The graph is a discovery layer: existing Syncline
+proof and review gates remain authoritative.
+
+Ingestion limits are explicit: repository snapshots must pass the existing complete-archive checks (up to 200,000
+files, 1.5 GB unpacked, 40 MB per file); OpenAPI extraction examines at most 2,000 candidate files, 2 MB per file
+and 80 MB total; Markdown graph analysis indexes at most 1 MB and 500 evidence blocks per page; docs ingestion
+accepts at most 5,000 readable pages and 80 MB of page text. Hitting a
+limit is surfaced as a partial graph stage or a scan-limit record; partial input is never silently treated as a full
+product baseline. The optional `OASDIFF_BIN` adapter compares changed OpenAPI files at the exact base/head SHAs during
+the same merge check. It does not fetch external references, handles add/delete/parse/tool failures as partial
+coverage, and provides bounded mechanical hints to the existing docs review. It cannot make publication or visibility
+decisions. The current adapter compares self-contained spec files; split-file local references are reported as partial
+when they cannot resolve. Install and pin the oasdiff CLI in the worker image to enable it; leaving the setting empty
+disables only the semantic diff adapter.
+
+The Doc Console source and actual product/vendor repositories are not part of this checkout yet. This repo now has the
+product/surface mapping, graph storage and extraction contracts, and a same-run knowledge-graph stage. The real product
+repos are still needed to verify language/framework coverage, domain relationships (handlers, events, error codes,
+SDKs), API visibility rules against actual specs, and the Day 0 graph output. The Doc Console source is needed to wire
+its real spec filtering, preview and go-live handlers into this same Syncline check and review flow; those calls are
+not guessed or simulated here.
+
+RKG modules live in `app/knowledge/`: `graph.py` owns Neo4j storage and snapshot lifecycle, `extract.py` owns source
+and docs facts/scopes, `openapi.py` owns API contract entities, `api_diff.py` adapts semantic OpenAPI changes, and
+`scip.py` ingests optional precise symbol indexes. The reviewed technical gaps and production exit
+criteria are tracked in [`docs/architecture/technical-edge-cases.md`](docs/architecture/technical-edge-cases.md).
+
 ## Slack slash command
 
 Each customer makes a Slack app with a slash command whose request URL is `<API>/ask?key=<workspace key>`, and pastes the app's **signing secret** in Settings → Ask from anywhere. The key picks the workspace; every request must also carry a valid Slack signature (`X-Slack-Signature`, timestamp within 5 minutes) or it's refused.

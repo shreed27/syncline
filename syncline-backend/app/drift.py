@@ -2,7 +2,9 @@
 and examples that are now wrong or features with no docs, and record flags with the proof from both sides."""
 import base64
 import fnmatch
+import hashlib
 import json
+import posixpath
 import re
 import statistics
 import tempfile
@@ -17,7 +19,7 @@ from zoneinfo import ZoneInfo
 from fastapi import HTTPException
 
 from . import ai
-from . import agenttest, facts, integrations, jobs, webdocs
+from . import agenttest, facts, integrations, jobs, knowledge, webdocs
 from .analyze import analyze
 from .audit import Auditor
 from .codeindex import CodeIndex, Snapshot
@@ -42,6 +44,8 @@ AUDIT_SAVE_SECONDS = 20  # how often a running audit notes which pages are done,
 AGENT_TESTS_PER_PR = 5  # each is three short AI calls
 LINK_SCAN_PAGES = 80  # pages searched for the same wrong text elsewhere
 FIRST_CHECK_COMMITS = 30
+MAX_GRAPH_DOC_PAGES = 5000
+MAX_GRAPH_DOC_BYTES = 80_000_000
 
 
 def doc_pages(tree: list[dict], prefix: str) -> list[str]:
@@ -79,6 +83,93 @@ def suggest_docs_folder(tree: list[dict]) -> str:
     return ""
 
 
+def _write_docs_knowledge(graph: knowledge.KnowledgeGraph, gh: Gh, ws_id: str, product_id: str,
+                          product: dict | None, docs: "Docs") -> list[str]:
+    """Write one complete, country-scoped docs-site snapshot; retain old scopes if any read is incomplete."""
+    site = docs.site
+    surfaces = [s for s in (product or {}).get("docSurfaces", []) if s.get("docsSiteId") == site.get("id")]
+    if product and not surfaces:
+        raise ValueError(f"Product {product_id} has no configured docs surface for {site.get('id')}")
+    if not surfaces:
+        surfaces = [{"country": "shared", "contentScope": "all", "pathPrefix": ""}]
+
+    active: list[dict[str, str]] = []
+    coverage: list[str] = []
+    if site.get("repo"):
+        repo_name = site["repo"]
+        repo_info = gh.get(f"/repos/{repo_name}")
+        if not repo_info:
+            raise ValueError(f"Cannot read docs repository {repo_name}")
+        branch = site.get("branch") or repo_info.get("default_branch")
+        head = gh.get(f"/repos/{repo_name}/commits/{branch}")
+        if not head:
+            raise ValueError(f"Cannot read docs branch {branch} in {repo_name}")
+        snap = _snapshot(gh, repo_name, head["sha"])
+        if not snap:
+            raise ValueError(f"Cannot download docs snapshot for {repo_name}")
+        try:
+            if not snap.complete:
+                raise ValueError(f"Docs snapshot for {repo_name} was incomplete; previous graph snapshot was retained")
+            for surface in surfaces:
+                prefix, scope, excluded, includes = knowledge.site_scope(surface, site, surfaces)
+                country = str(surface.get("country") or "shared")
+                manifest = knowledge.SourceManifest(ws_id, product_id, repo_name, head["sha"], "vendor_docs",
+                                                    country=country, complete=True, scope=scope,
+                                                    scope_group=str(site.get("id") or repo_name),
+                                                    content_scope=str(surface.get("contentScope") or "all"))
+                result = graph.write_snapshot(manifest, knowledge.records_from_snapshot(
+                    snap, manifest, path_prefix=prefix, exclude_prefixes=excluded, include_prefixes=includes))
+                if result.get("status") != "written":
+                    raise ValueError(f"Docs scope {country} was not applied to the graph ({result.get('status')})")
+                coverage.extend(result.get("coverageIssues", []))
+                active.append({"country": country, "scope": scope})
+        finally:
+            snap.close()
+        graph.prune_scopes(ws_id, product_id, repo_name, "vendor_docs", str(site.get("id") or repo_name), active)
+        return sorted(set(coverage))
+
+    page_paths = docs.pages()
+    if docs.pages_truncated:
+        raise ValueError("Published docs discovery hit a page or sitemap limit; previous graph snapshot was retained")
+    if len(page_paths) > MAX_GRAPH_DOC_PAGES:
+        raise ValueError(f"Published docs site has {len(page_paths)} pages; graph ingestion limit is {MAX_GRAPH_DOC_PAGES}")
+    texts: dict[str, str] = {}
+    text_bytes = 0
+    for page in page_paths:
+        text = docs.text(page)
+        if text is None:
+            raise ValueError(f"Published docs page {page} could not be read; previous graph snapshot was retained")
+        text_bytes += len(text.encode("utf-8"))
+        if text_bytes > MAX_GRAPH_DOC_BYTES:
+            raise ValueError(f"Published docs site exceeds the {MAX_GRAPH_DOC_BYTES // 1_000_000} MB graph-ingestion limit; previous graph snapshot was retained")
+        texts[page] = text
+    if not texts:
+        raise ValueError("Published docs site returned no readable pages")
+    fingerprint = hashlib.sha256("\0".join(
+        f"{path}:{hashlib.sha256(text.encode('utf-8')).hexdigest()}" for path, text in sorted(texts.items())
+    ).encode()).hexdigest()
+    repo_name = str(site.get("baseUrl") or docs.label)
+    for surface in surfaces:
+        prefix, scope, excluded, includes = knowledge.site_scope(surface, {**site, "path": ""}, surfaces)
+        scoped = {path: text for path, text in texts.items()
+                  if (not prefix or path.startswith(prefix.rstrip("/") + "/"))
+                  and not any(path.startswith(x.rstrip("/") + "/") for x in excluded)
+                  and (not includes or any(path == x or path.startswith(x.rstrip("/") + "/") for x in includes))}
+        if not scoped:
+            raise ValueError(f"Published docs scope {surface.get('country', 'shared')} has no pages")
+        country = str(surface.get("country") or "shared")
+        manifest = knowledge.SourceManifest(ws_id, product_id, repo_name, fingerprint, "vendor_docs",
+                                            country=country, scope=scope, scope_group=str(site.get("id") or repo_name),
+                                            content_scope=str(surface.get("contentScope") or "all"))
+        result = graph.write_snapshot(manifest, knowledge.records_from_pages(scoped, manifest))
+        if result.get("status") != "written":
+            raise ValueError(f"Published docs scope {country} was not applied to the graph")
+        coverage.extend(result.get("coverageIssues", []))
+        active.append({"country": country, "scope": scope})
+    graph.prune_scopes(ws_id, product_id, repo_name, "vendor_docs", str(site.get("id") or repo_name), active)
+    return sorted(set(coverage))
+
+
 # ---------- Docs sources: a folder in a repo, or a published site ----------
 
 class Docs:
@@ -88,6 +179,7 @@ class Docs:
         self.gh, self.site, self.ignore = gh, site, ignore or []
         self.is_url = not site.get("repo")
         self._pages: list[str] | None = None
+        self.pages_truncated = False
         self._text: dict[str, str | None] = {}
         self.scan_limit: int | None = LINK_SCAN_PAGES  # pages the rules may read; None once all are loaded
 
@@ -119,7 +211,9 @@ class Docs:
     def pages(self) -> list[str]:
         if self._pages is None:
             if self.is_url:
-                self._pages = [webdocs.page_id(u, self.site["baseUrl"]) for u in webdocs.list_pages(self.site["baseUrl"])]
+                discovered = webdocs.list_pages(self.site["baseUrl"])
+                self.pages_truncated = discovered.truncated
+                self._pages = [webdocs.page_id(u, self.site["baseUrl"]) for u in discovered]
             else:
                 tree = self.gh.get(f"/repos/{self.site['repo']}/git/trees/{self.site['branch']}", recursive=1) or {}
                 self._pages = doc_pages(tree.get("tree", []), self.site.get("path", ""))
@@ -158,7 +252,16 @@ def _docs_url(site: dict, path: str) -> str | None:
 def queue_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> bool:
     """Start a check (trigger "audit" for a full baseline scan) in the background unless one is already running.
     A merge during a check is checked right after it."""
-    return jobs.enqueue(f"check-{ws_id}", "check", {"ws": ws_id, "trigger": trigger, "repos": repo_ids}, again=trigger == "merge")
+    return jobs.enqueue(f"check-{ws_id}", "check", {"ws": ws_id, "trigger": trigger, "repos": repo_ids},
+                        again=trigger == "merge", combine=_one_check)
+
+
+def _one_check(a: dict, b: dict) -> dict:
+    """Two asks for a check become one: merges in several repos are all checked, and "every repo" (None) wins.
+    A full audit stays a full audit."""
+    repos = None if a.get("repos") is None or b.get("repos") is None else sorted(set(a["repos"]) | set(b["repos"]))
+    trigger = "audit" if "audit" in (a.get("trigger"), b.get("trigger")) else a.get("trigger") or b.get("trigger")
+    return {**a, "trigger": trigger, "repos": repos}
 
 
 def _check_job(p: dict, attempt: int) -> None:
@@ -207,7 +310,7 @@ def _diff_for(gh: Gh, repo: str, branch: str, last_sha: str | None, lookback_day
         return None
     head_sha = head["sha"]
     head_at = _ms(head.get("commit", {}).get("committer", {}).get("date"))
-    empty = {"head": head_sha, "diff": "", "messages": "", "patches": {}, "headAt": head_at}
+    empty = {"head": head_sha, "base": last_sha, "diff": "", "messages": "", "patches": {}, "headAt": head_at}
     base = last_sha
     if not base:
         since = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
@@ -225,7 +328,7 @@ def _diff_for(gh: Gh, repo: str, branch: str, last_sha: str | None, lookback_day
         return empty
     messages = "\n".join(f"- {c['commit']['message'].splitlines()[0]}" for c in cmp.get("commits", [])[-100:])
     diff, patches = _diff_text(cmp.get("files", []), len(cmp.get("files", [])), ignore)
-    return {"head": head_sha, "diff": diff, "messages": messages, "patches": patches, "headAt": head_at}
+    return {"head": head_sha, "base": base, "diff": diff, "messages": messages, "patches": patches, "headAt": head_at}
 
 
 def _ms(iso: str | None) -> int | None:
@@ -332,21 +435,31 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
     if repo_ids:
         repos = [r for r in repos if r[0] in repo_ids]
     sites = {s["id"]: s for s in w["docsSites"]}
+    product_for_repo: dict[str, dict] = {}
+    for product_doc in ref.collection("products").where("enabled", "==", True).stream():
+        product = product_doc.to_dict() or {}
+        for product_repo_id in product.get("repoIds", []):
+            product_for_repo[str(product_repo_id)] = {**product, "id": product_doc.id}
 
     run_ref = ref.collection("runs").document()
-    run_ref.set({"trigger": trigger, "startedAt": now_ms(), "reposChecked": 0, "flagsFound": 0})
-    if not ai.has_key():
-        run_ref.update({"finishedAt": now_ms(), "error": "No AI key yet. Add your AI key in Settings → AI, then run the check again."})
-        ref.update({"lastRun": {"at": now_ms(), "reposChecked": 0, "flagsFound": 0, "trigger": trigger}})
-        return
+    graph = knowledge.KnowledgeGraph()
+    run_ref.set({"trigger": trigger, "startedAt": now_ms(), "reposChecked": 0, "flagsFound": 0,
+                 "stages": {"syncline": "running", "knowledgeGraph": "disabled" if not graph.configured else "queued",
+                            "docConsole": "not_configured"}})
+    ai_ready = ai.has_key()
 
     found: list[dict] = []
     errors: list[str] = []
+    graph_errors: list[str] = []
+    graph_coverage: list[str] = []
+    api_diff_coverage: list[str] = []
+    notices = [] if ai_ready else ["No AI key yet. Add your AI key in Settings → AI, then run the check again."]
     pages_total = 0
     s = w.get("settings") or {}
     style = s.get("styleRules", "") if has(w, "styleRules") else ""
     ignore = s.get("ignorePaths") or []
     checked = 0
+    graph_docs_done: set[tuple[str, str]] = set()
     index, index_site = None, None
     try:
         with Gh(w["githubInstallationId"]) as gh:
@@ -376,11 +489,41 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
                 repos.sort(key=lambda r: str(r[1].get("docsSiteId")))
             for repo_id, repo in repos:
                 d = docs.get(repo.get("docsSiteId")) or next(iter(docs.values()))
-                if not d.pages():
-                    continue  # nothing to compare against: keep the bookmark so these commits are read once the docs are fixed
+                has_docs = bool(d.pages())
+                if not has_docs and ai_ready:
+                    errors.append(f"{repo['fullName']}: no docs pages found; changes were left unchecked")
                 ctx = {"ref": ref, "w": w, "repo_id": repo_id, "repo": repo, "docs": d, "seen": seen, "style": style, "api_spec": api_spec, "ignore": ignore}
+                product = product_for_repo.get(repo_id)
+                if product:
+                    ctx["product"] = product
                 try:
-                    if trigger == "audit":
+                    if ai_ready and has_docs and trigger != "audit":
+                        got = _diff_for(gh, repo["fullName"], repo.get("defaultBranch", "main"),
+                                       repo.get("lastCheckedSha"), 14, ignore)
+                        ctx["diffLoaded"], ctx["diff"] = True, got
+                        if got and got.get("patches"):
+                            try:
+                                api_result = knowledge.api_diff.compare_changed_specs(
+                                    gh, repo["fullName"], got.get("base"), got["head"], list(got["patches"])
+                                )
+                                ctx["api_change_context"] = knowledge.api_diff.prompt_context(api_result)
+                                if api_result.get("status") == "partial":
+                                    api_diff_coverage.append(f"{repo['fullName']}:{api_result.get('reason', 'api_diff_partial')}")
+                            except Exception as api_diff_error:
+                                ctx["api_change_context"] = "Semantic API diff unavailable; review the changed specification files directly."
+                                api_diff_coverage.append(f"{repo['fullName']}:api_diff_{type(api_diff_error).__name__}")
+                        if graph.configured and got and got.get("patches"):
+                            product_id = (product or {}).get("id") or f"repo-{repo_id}"
+                            try:
+                                ctx["knowledge_context"] = graph.context_for_changes(
+                                    ws_id, product_id, repo["fullName"], list(got["patches"])
+                                )
+                            except Exception as graph_read_error:
+                                traceback.print_exc()
+                                graph_errors.append(f"{repo['fullName']}: knowledge graph lookup {type(graph_read_error).__name__}")
+                    if not ai_ready or not has_docs:
+                        new = []
+                    elif trigger == "audit":
                         if index_site != d.site["id"]:
                             if index:
                                 index[0].close()
@@ -391,7 +534,60 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
                             errors.append(f"{repo['fullName']}: {ctx['stopped']} The next full audit carries on from here")
                     else:
                         new = _diff_repo(gh, ctx)
-                    checked += 1
+                    # Persist a deterministic, commit-pinned product snapshot inside this same Syncline
+                    # check. It is an auxiliary stage of this run, not a second scan/job.
+                    if graph.configured:
+                        product_id = (product or {}).get("id") or f"repo-{repo_id}"
+                        try:
+                            current = gh.get(f"/repos/{repo['fullName']}/commits/{repo.get('defaultBranch', 'main')}")
+                            if current:
+                                snap = _snapshot(gh, repo["fullName"], current["sha"])
+                                if snap:
+                                    try:
+                                        manifest = knowledge.SourceManifest(ws_id, product_id, repo["fullName"], current["sha"], "product_code", complete=snap.complete)
+                                        scip_file = knowledge.scip.index_path(os.environ.get("SCIP_INDEX_ROOT"), repo["fullName"], current["sha"])
+                                        code_records = knowledge.records_from_snapshot(snap, manifest)
+                                        if scip_file and scip_file.is_file():
+                                            try:
+                                                from itertools import chain
+                                                scip_records = knowledge.scip.records_from_file(scip_file, manifest)
+                                                code_records = chain(code_records, scip_records)
+                                            except (OSError, UnicodeError, ValueError, TypeError) as scip_error:
+                                                graph_coverage.append(f"{repo['fullName']}:scip_index_{type(scip_error).__name__}")
+                                        code_result = graph.write_snapshot(manifest, code_records)
+                                        docs_manifest = knowledge.SourceManifest(ws_id, product_id, repo["fullName"], current["sha"], "product_docs", complete=snap.complete)
+                                        docs_result = graph.write_snapshot(docs_manifest, knowledge.records_from_snapshot(snap, docs_manifest))
+                                        for result in (code_result, docs_result):
+                                            graph_coverage.extend(f"{repo['fullName']}:{issue}" for issue in result.get("coverageIssues", []))
+                                        if code_result["status"] != "written" or docs_result["status"] != "written":
+                                            graph_errors.append(f"{repo['fullName']}: incomplete repository snapshot was not applied to the graph")
+                                            run_ref.update({"stages.knowledgeGraph": "partial"})
+                                        else:
+                                            run_ref.update({"stages.knowledgeGraph": "partial" if graph_coverage else "complete",
+                                                            "knowledgeGraphUpdatedAt": now_ms()})
+                                    finally:
+                                        snap.close()
+                                else:
+                                    graph_errors.append(f"{repo['fullName']}: knowledge graph snapshot could not be downloaded")
+                                    run_ref.update({"stages.knowledgeGraph": "partial"})
+                            if d.site.get("repo"):
+                                doc_scope = (product_id, d.site["id"])
+                                if doc_scope not in graph_docs_done:
+                                    graph_docs_done.add(doc_scope)
+                                    graph_coverage.extend(f"{d.label}:{issue}" for issue in
+                                                          _write_docs_knowledge(graph, gh, ws_id, product_id, product, d))
+                            elif d.site.get("baseUrl"):
+                                doc_scope = (product_id, d.site["id"])
+                                if doc_scope not in graph_docs_done:
+                                    graph_docs_done.add(doc_scope)
+                                    graph_coverage.extend(f"{d.label}:{issue}" for issue in
+                                                          _write_docs_knowledge(graph, gh, ws_id, product_id, product, d))
+                        except Exception as graph_error:
+                            traceback.print_exc()
+                            graph_errors.append(f"{repo['fullName']}: knowledge graph {type(graph_error).__name__}")
+                            run_ref.update({"stages.knowledgeGraph": "partial"})
+                    if ai_ready and has_docs:
+                        checked += 1
                     found += new
                 except ai.AiError as e:
                     errors.append(f"{repo['fullName']}: {e}")
@@ -411,10 +607,19 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
     finally:
         if index:
             index[0].close()
+        graph.close()
 
-    finish = {"finishedAt": now_ms(), "flagsFound": len(found)}
-    if errors:
-        finish["error"] = "; ".join(errors)[:500]
+    finish = {"finishedAt": now_ms(), "flagsFound": len(found),
+              "stages.syncline": "skipped" if not ai_ready else "complete" if not errors else "partial"}
+    if graph.configured:
+        finish["stages.knowledgeGraph"] = "partial" if graph_errors or graph_coverage else "complete"
+        if graph_coverage:
+            finish["knowledgeGraphCoverage"] = sorted(set(graph_coverage))[:100]
+    if api_diff_coverage:
+        finish["apiDiffCoverage"] = sorted(set(api_diff_coverage))[:100]
+    run_errors = errors + graph_errors + notices
+    if run_errors:
+        finish["error"] = "; ".join(run_errors)[:500]
     run_ref.update(finish)
     upd = {"lastRun": {"at": now_ms(), "reposChecked": checked, "flagsFound": len(found), "trigger": trigger}}
     if trigger == "audit" and not errors:
@@ -430,6 +635,9 @@ def _save_flag(ctx: dict, f: dict, *, kind: str, sha: str, commit_at: int | None
     d: Docs = ctx["docs"]
     repo, repo_id = ctx["repo"], ctx["repo_id"]
     page = f.get("docsPath", "")
+    surface = _surface_for_page(ctx.get("product"), d.site, page)
+    if ctx.get("product") and not surface:
+        return None
     after = (f.get("after") or "").strip("\n")
     if kind == "undocumented":
         exists = page in d.pages()
@@ -464,6 +672,10 @@ def _save_flag(ctx: dict, f: dict, *, kind: str, sha: str, commit_at: int | None
         "checks": {"rule": bool(f.get("ruleConfirmed") or f.get("source") == "rule"), "grounded": f.get("grounded"),
                    "verified": f.get("verified")},
     }
+    if ctx.get("product"):
+        flag["productId"] = ctx["product"]["id"]
+        flag["country"] = surface.get("country", "shared")
+        flag["contentScope"] = surface.get("contentScope", "all")
     if f.get("reviewNote"):
         flag["reviewNote"] = f["reviewNote"]
     if commit_at:
@@ -482,6 +694,35 @@ def _save_flag(ctx: dict, f: dict, *, kind: str, sha: str, commit_at: int | None
     return {**flag, "id": doc.id}
 
 
+def _surface_for_page(product: dict | None, site: dict, page: str) -> dict | None:
+    """Resolve a page into exactly one configured country and content boundary."""
+    if not product:
+        return None
+    surfaces = [s for s in product.get("docSurfaces", []) if s.get("docsSiteId") == site.get("id")]
+    if not surfaces:
+        return None
+    site_path = str(site.get("path") or "").strip("/")
+
+    def beneath(path: str, prefix: str) -> bool:
+        return not prefix or path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+    regional = [posixpath.join(site_path, str(s.get("pathPrefix") or "").strip("/"))
+                for s in surfaces if s.get("country") != "shared" and s.get("pathPrefix")]
+    matches = []
+    for surface in surfaces:
+        prefix = posixpath.join(site_path, str(surface.get("pathPrefix") or "").strip("/")) if surface.get("pathPrefix") else site_path
+        if not beneath(page, prefix):
+            continue
+        if surface.get("country") == "shared" and not surface.get("pathPrefix") and any(beneath(page, x) for x in regional):
+            continue
+        content_paths = [posixpath.join(prefix, str(x).strip("/")) if prefix else str(x).strip("/")
+                         for x in surface.get("contentPaths", []) if x]
+        if content_paths and not any(beneath(page, x) for x in content_paths):
+            continue
+        matches.append(surface)
+    return matches[0] if len(matches) == 1 else None
+
+
 PAGE_HEADS_MAX_PAGES = 80
 
 
@@ -498,9 +739,36 @@ def _page_heads(d: "Docs") -> dict[str, str]:
     return out
 
 
+def _verify_graph_doc_hints(context: str, docs: "Docs") -> str:
+    """Keep only graph page/line hints that still exist in the current docs source."""
+    current_pages = set(docs.pages())
+    verified = []
+    for line in context.splitlines():
+        match = re.match(r"^(.*?; linked docs \[)(.*)(\])$", line)
+        if not match:
+            continue
+        refs = []
+        for ref in match.group(2).split(", "):
+            page_match = re.match(r"^[^:]+:(.+?)(?:#L(\d+)@([0-9a-f]{64}))?$", ref)
+            if not page_match:
+                continue
+            page, line_number, line_hash = page_match.groups()
+            if page not in current_pages:
+                continue
+            if line_number:
+                text = docs.text(page) or ""
+                rows = text.splitlines()
+                index = int(line_number) - 1
+                if index < 0 or index >= len(rows) or hashlib.sha256(rows[index].encode("utf-8")).hexdigest() != line_hash:
+                    continue
+            refs.append(ref)
+        verified.append(match.group(1) + ", ".join(refs) + match.group(3))
+    return "\n".join(verified)[:8000]
+
+
 def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
     repo, d = ctx["repo"], ctx["docs"]
-    got = _diff_for(gh, repo["fullName"], repo.get("defaultBranch", "main"), repo.get("lastCheckedSha"), 14, ctx.get("ignore"))
+    got = ctx.get("diff") if ctx.get("diffLoaded") else _diff_for(gh, repo["fullName"], repo.get("defaultBranch", "main"), repo.get("lastCheckedSha"), 14, ctx.get("ignore"))
     if not got:
         return []
     new: list[dict] = []
@@ -509,8 +777,11 @@ def _diff_repo(gh: Gh, ctx: dict) -> list[dict]:
             d.load_all()
         except Exception:
             traceback.print_exc()  # the check still works page by page
+        graph_context = _verify_graph_doc_hints(ctx.get("knowledge_context", ""), d)
         res = analyze(repo=repo["fullName"], diff=got["diff"], messages=got["messages"], docs=d, style=ctx["style"],
-                      api_spec=ctx["api_spec"], feedback=_feedback(ctx["ref"], ctx["repo_id"]))
+                      api_spec=ctx["api_spec"], knowledge_context=graph_context,
+                      api_change_context=ctx.get("api_change_context", ""),
+                      feedback=_feedback(ctx["ref"], ctx["repo_id"]))
         flags, missing = res["flags"], res["missing"]
         for f in flags:
             saved = _save_flag(ctx, f, kind=f.get("kind") or "statement", sha=got["head"], commit_at=got["headAt"],
