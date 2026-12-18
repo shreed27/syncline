@@ -88,12 +88,15 @@ The current workspace contains Syncline backend/frontend plus the knowledge-grap
 - OASDiff can compare changed, self-contained spec files at base/head revisions when `OASDIFF_BIN` is configured. The result is currently a bounded hint to the existing AI docs review.
 - SCIP can ingest commit-addressed `scip print --json` artifacts when `SCIP_INDEX_ROOT` is configured. Syncline does not run language indexers.
 - Existing preview endpoints inspect docs folders or published sites for setup. They are **not** Doc Console’s rendered spec preview or Go Live integration.
+- A deterministic preview-verification core now exists in `syncline-backend/app/preview_verify.py`. It accepts revision-pinned Doc Console render evidence, enforces artifact limits/path safety, validates emitted OpenAPI structure without network access or code execution, fingerprints artifacts, and classifies results PASS/FAIL/BLOCKED against a same-product/surface/country baseline. Backend run records/frontend types and Run Log can carry these results.
+- The preview-verification core is not yet called by an actual Doc Console adapter, endpoint, or release flow. The existing Syncline run explicitly marks `stages.previewVerification` as `not_configured`; it cannot clear a preview for release. Current preview evidence schema is an internal adapter contract pending inspection of Doc Console source.
 - `technical-edge-cases.md` records parser, source, graph, policy and release edge cases.
 
 ### Not present or not yet proven
 
 - No Razorpay Subscriptions source repo, vendor docs repo or Doc Console source is attached to this checkout.
 - No Doc Console client, real endpoint wiring, Specs/Go Live product views, rendered preview integration, vendor PR coordination or live-pointer verification is implemented.
+- The preview-verification core has no trusted Doc Console caller, persisted evidence writer, baseline-selection service, actual renderer/example checks, or publication gate yet. It is an integration-ready validator scaffold, not a verified Doc Console preview.
 - Product `apiVisibility` allow/deny configuration is saved but is not yet applied to API findings/publication decisions.
 - The current `apiSpec` setting is a workspace-level single repo/path value, not a verified product/country spec registry.
 - OpenAPI extraction is structural and bounded. OASDiff is optional and only compares changed self-contained files; derived country specs, split-file bundles and rendered MDX are not connected.
@@ -111,15 +114,16 @@ The current workspace contains Syncline backend/frontend plus the knowledge-grap
 2. **Apply visibility policy:** implement deterministic per-country API inclusion/exclusion using actual Doc Console output and actual Subscriptions rules. Make excluded/internal endpoints ineligible for public-doc coverage findings. Add reviewable decisions with owner/reason/revision.
 3. **Make check completeness visible:** report API diff and source coverage states in the Syncline Run Log. The UI must distinguish complete, partial, disabled and failed checks; never show a clean result when a required input or adapter was unavailable.
 4. **Persist an evidence record:** retain stable API change IDs/locations, exact source and docs revisions, policy decision, affected pages, and the final human decision. Do not make the model prompt the only place where API diff results exist.
-5. **Create a Day 0 inventory/review surface:** detected repos/specs/pages/scopes/exclusions/parser coverage/unresolved refs and why each source was included or omitted.
+5. **Connect preview verification to Doc Console:** verify its actual render contract and baseline selection, call `preview_verify.verify_preview` only with trusted pinned outputs, persist results on the Syncline run/release, and gate Go Live on PASS plus human approval. Keep repository-code execution outside the Syncline API process.
+6. **Create a Day 0 inventory/review surface:** detected repos/specs/pages/scopes/exclusions/parser coverage/unresolved refs and why each source was included or omitted.
 
 ### Before expanding across Razorpay products or enabling publication
 
-6. Add graph-scope coordination, monotonic revision handling, abandoned-build cleanup, retries and restore/migration drills.
-7. Match symbol identity across repos and reconcile SCIP coverage with existing parsers; indexers/artifact provenance and supported-language coverage need explicit reporting.
-8. Build a product-scoped adapter for Doc Console’s actual APIs, preview, go-live, PR state and live-pointer verification. Make retries idempotent and model split/partial releases and rollback.
-9. Add a real golden corpus from Subscriptions: hidden APIs, country filters, split `$ref`s, generated vs authored pages, MDX/Mintlify constructs, route/handler examples, deletions/moves, failed source reads, duplicate/out-of-order webhooks and partial publication.
-10. Run production-like Neo4j and Doc Console integration tests before enabling any automatic PR/publication behavior.
+7. Add graph-scope coordination, monotonic revision handling, abandoned-build cleanup, retries and restore/migration drills.
+8. Match symbol identity across repos and reconcile SCIP coverage with existing parsers; indexers/artifact provenance and supported-language coverage need explicit reporting.
+9. Build a product-scoped adapter for Doc Console’s actual APIs, preview, go-live, PR state and live-pointer verification. Make retries idempotent and model split/partial releases and rollback.
+10. Add a real golden corpus from Subscriptions: hidden APIs, country filters, split `$ref`s, generated vs authored pages, MDX/Mintlify constructs, route/handler examples, deletions/moves, failed source reads, duplicate/out-of-order webhooks and partial publication.
+11. Run production-like Neo4j and Doc Console integration tests before enabling any automatic PR/publication behavior.
 
 ## Recommended onboarding when source repos arrive
 

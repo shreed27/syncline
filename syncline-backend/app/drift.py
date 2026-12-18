@@ -445,7 +445,7 @@ def _run_check(ws_id: str, trigger: str, repo_ids: list[str] | None = None) -> N
     graph = knowledge.KnowledgeGraph()
     run_ref.set({"trigger": trigger, "startedAt": now_ms(), "reposChecked": 0, "flagsFound": 0,
                  "stages": {"syncline": "running", "knowledgeGraph": "disabled" if not graph.configured else "queued",
-                            "docConsole": "not_configured"}})
+                            "docConsole": "not_configured", "previewVerification": "not_configured"}})
     ai_ready = ai.has_key()
 
     found: list[dict] = []

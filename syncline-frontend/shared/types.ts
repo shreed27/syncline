@@ -198,9 +198,18 @@ export interface Run {
     syncline?: "queued" | "running" | "complete" | "partial" | "disabled" | "skipped";
     knowledgeGraph?: "queued" | "running" | "complete" | "partial" | "disabled" | "skipped";
     docConsole?: "queued" | "running" | "complete" | "partial" | "disabled" | "skipped" | "not_configured";
+    previewVerification?: "queued" | "running" | "complete" | "partial" | "disabled" | "skipped" | "not_configured";
   };
   /** Explicit graph limits/parser gaps, such as unresolved OpenAPI refs or unsupported source languages. */
   knowledgeGraphCoverage?: string[];
+  /** Evidence returned by the deterministic Doc Console preview gate. */
+  previewVerification?: {
+    status: "pass" | "fail" | "blocked";
+    baselineCompared: boolean;
+    artifactFingerprint?: string;
+    issues?: string[];
+    checks: { id: string; status: "pass" | "fail" | "blocked"; detail: string }[];
+  };
 }
 
 /** users/{uid} */

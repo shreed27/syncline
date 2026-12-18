@@ -324,6 +324,7 @@ One row per working session, newest first.
 
 | Date | What happened |
 | --- | --- |
+| 2026-12-18 | Added a deterministic, non-executing preview-verification core with pinned provenance, bounded artifact validation, OpenAPI checks, baseline regression classification and PASS/FAIL/BLOCKED results; exposed result types in the Syncline Run Log. It remains unconnected until Doc Console source/preview contract is supplied. |
 | 2026-12-18 | Consolidated durable agent handoff in `MEMORY.md`; added root `AGENTS.md`; marked earlier Doc Console scheduling plan as superseded; clarified RKG/OASDiff/SCIP scaffold state and pilot limits |
 | 2026-12-18 | This working log created, as a Claude Doc and as this file |
 | 2026-12-17 | The two wrong flags explained; doc-console briefing read; integration settled (Syncline as the product, doc-console behind it); knowledge graph and Day 0 plan with Neo4j and determinism tiers; Subscriptions chosen as pilot; end-to-end merged-PR flow; merge-check bug fixed so merges in several repos are all checked, with tests; edge-case audit written |

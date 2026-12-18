@@ -31,16 +31,24 @@ export function RunSteps({ run }: { run: Run }) {
     <ol className="run-steps">
       {STEPS.map((s, i) => {
         const graphDone = run.stages?.knowledgeGraph === "complete";
+        const graphNotRequired = run.stages?.knowledgeGraph === "disabled" || run.stages?.knowledgeGraph === "skipped";
         const consoleDone = run.stages?.docConsole === "complete";
         const integrationStep = i === STEPS.length - 1;
-        const state = run.error && i === current ? "error"
-          : done && integrationStep && run.stages?.knowledgeGraph === "partial" ? "warn"
-          : done && integrationStep && graphDone && (consoleDone || run.stages?.docConsole === "not_configured") ? "done"
+        const verification = run.previewVerification?.status;
+        const state = (run.error && i === current) || (done && integrationStep && verification === "fail") ? "error"
+          : done && integrationStep && (run.stages?.knowledgeGraph === "partial" || run.stages?.previewVerification === "not_configured" || verification === "blocked") ? "warn"
+          : done && integrationStep && (graphDone || graphNotRequired) && consoleDone && verification === "pass" ? "done"
           : i < current ? "done" : i === current ? "active" : "todo";
         const label = integrationStep && run.stages?.knowledgeGraph === "partial"
           ? "Product knowledge refresh · coverage is partial"
-          : integrationStep && run.stages?.docConsole === "not_configured"
-          ? "Product knowledge refresh · Doc Console hookup pending"
+          : integrationStep && run.stages?.previewVerification === "not_configured"
+          ? "Doc Console preview verification · hookup pending"
+          : integrationStep && verification === "pass"
+          ? "Doc Console preview verification · passed"
+          : integrationStep && verification === "fail"
+          ? "Doc Console preview verification · regression found"
+          : integrationStep && verification === "blocked"
+          ? "Doc Console preview verification · blocked"
           : s.label;
         return (
           <li key={s.label} data-state={state} style={{ "--i": i } as CSSProperties}>
@@ -61,7 +69,7 @@ export function runSummary(run: Run) {
   const repos = `${run.reposChecked} ${run.reposChecked === 1 ? "repo" : "repos"}`;
   const result = run.flagsFound
     ? `Checked ${repos} · ${run.flagsFound} ${run.flagsFound === 1 ? "page needs" : "pages need"} a fix`
-    : `Checked ${repos} · your docs match your code`;
+    : `Checked ${repos} · no docs drift found by the checks that ran`;
   const coverageLabels: Record<string, string> = {
     semantic_parser_unavailable: "some code uses an unsupported semantic parser",
     openapi_scan_limit: "OpenAPI scan limit reached",
@@ -71,9 +79,14 @@ export function runSummary(run: Run) {
     markdown_page_text_limit: "a docs page exceeded the graph analysis limit",
   };
   const coverage = [...new Set((run.knowledgeGraphCoverage ?? []).map((x) => x.slice(x.lastIndexOf(":") + 1)))];
-  return run.stages?.knowledgeGraph === "partial"
-    ? `${result} · graph coverage partial: ${coverage.map((x) => coverageLabels[x] ?? x).join("; ") || "see run details"}`
-    : result;
+  const parts = [result];
+  if (run.stages?.knowledgeGraph === "partial") {
+    parts.push(`graph coverage partial: ${coverage.map((x) => coverageLabels[x] ?? x).join("; ") || "see run details"}`);
+  }
+  if (!run.previewVerification || run.previewVerification.status !== "pass") {
+    parts.push("Doc Console preview verification has not cleared this release");
+  }
+  return parts.join(" · ");
 }
 
 /** Floats over the dashboard while a check runs, then shows the result for a few seconds. */
@@ -100,7 +113,29 @@ export function RunLog({ run, error, onClose }: { run: Run | undefined; error: s
       </header>
       <RunSteps run={run} />
       {done && <p className="run-log-result">{runSummary(run)}</p>}
+      {run.previewVerification && <PreviewVerification result={run.previewVerification} />}
       {!done && <div className="run-log-bar" aria-hidden="true"><span /></div>}
     </aside>
+  );
+}
+
+function PreviewVerification({ result }: { result: NonNullable<Run["previewVerification"]> }) {
+  const title = result.status === "pass" ? "Preview checks passed"
+    : result.status === "fail" ? "Preview checks found a regression" : "Preview verification is blocked";
+  return (
+    <section className="preview-verification" data-state={result.status} aria-label="Preview verification results">
+      <h3>{title}</h3>
+      <ul>
+        {result.checks.map((check) => (
+          <li key={check.id} data-state={check.status}>
+            <b>{check.id.replaceAll("_", " ")}</b><span>{check.status.toUpperCase()}</span>
+            {check.detail && <small>{check.detail}</small>}
+          </li>
+        ))}
+      </ul>
+      {!result.baselineCompared && <p>Baseline comparison was unavailable; this preview is not cleared for release.</p>}
+      {!!result.issues?.length && <p>{result.issues.map((issue) => issue.replaceAll("_", " ")).join(" · ")}</p>}
+      {result.artifactFingerprint && <small>Preview evidence · {result.artifactFingerprint.slice(0, 12)}</small>}
+    </section>
   );
 }

@@ -31,6 +31,27 @@ The graph is a provenance and discovery index. It does not decide what is public
 | [SCIP](https://github.com/scip-code/scip) / [Sourcegraph precise navigation](https://sourcegraph.com/docs/code-navigation/precise-code-navigation) | Symbol identity, definition/reference links and cross-repo navigation, beyond matching identifier spelling. | Optional `SCIP_INDEX_ROOT` ingestion stores bounded, commit-pinned `scip print --json` identities and references; indexing remains in CI and no hosted Sourcegraph dependency is required. |
 | [Optic](https://github.com/opticdev/optic/wiki/Diff-and-Lint-OpenAPI) | Forward-only governance avoids applying new rules retroactively to existing APIs. | Useful policy principle for API visibility and lint rules: introduce reviewed policy for changed/new operations first, and do not suddenly flag the full legacy API. Verify maintenance status before considering code reuse. |
 
+## Rendered preview verification gate
+
+`app/preview_verify.py` is the deterministic verification core for a future Doc Console adapter. It accepts a
+revision-pinned render envelope, validates artifact paths and size limits, parses emitted OpenAPI documents without
+network access, checks duplicate operation IDs, and records a stable artifact fingerprint. It never executes code
+from a product or docs repository and never invokes shell commands. The adapter must provide the Doc Console render
+revision and named deterministic check results (for example, its renderer and example validator); those results are
+evidence inputs, not model-generated verdicts. Its authenticated server-side adapter can call
+`verify_and_record(run_ref, candidate, baseline)` to attach the result to the existing Syncline run rather than
+creating another scan/job.
+
+The gate reports `pass`, `fail`, or `blocked`. A baseline must be pinned to the same product, surface, country, docs
+revision, policy revision and Doc Console revision; only the product source SHA should differ.
+Candidate failures already present in a complete baseline are classified as `blocked` (pre-existing); newly failing
+checks are `fail`. Missing render, provenance, artifact, check or baseline evidence is `blocked`, never `pass`. A
+failure in OpenAPI syntax/shape or duplicate operation IDs is an artifact check failure. This gate is not connected to
+Doc Console yet because its source and preview contract have not been supplied. Syncline marks the preview stage as
+`not_configured`; no current scan result should be read as approval to publish. Doc Console remains responsible for
+rendering. If future checks need to run repository code, they must run in a separately isolated ephemeral worker,
+outside the Syncline API process, with pinned toolchains and strict resource/network limits.
+
 ## Edge-case register
 
 ### 1. Source identity, repository reads and snapshots

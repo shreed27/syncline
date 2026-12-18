@@ -427,6 +427,19 @@ html:has(.syncline-console), body:has(.syncline-console) { margin: 0; height: 10
 .obsidian-analytics-dashboard .run-log[data-state="error"] .run-log-pulse { background: #ef4444; animation: none; }
 @keyframes syn-ring { 70% { box-shadow: 0 0 0 8px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 .obsidian-analytics-dashboard .run-log-result { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgb(255 255 255 / 0.08); font-size: 13px; color: rgb(255 255 255 / 0.85); }
+.obsidian-analytics-dashboard .preview-verification { margin-top: 12px; padding: 12px; border: 1px solid rgb(255 255 255 / 0.1); border-radius: 10px; background: rgb(255 255 255 / 0.025); }
+.obsidian-analytics-dashboard .preview-verification h3 { margin: 0 0 8px; font-size: 12px; font-weight: 600; }
+.obsidian-analytics-dashboard .preview-verification[data-state="pass"] h3 { color: #4ade80; }
+.obsidian-analytics-dashboard .preview-verification[data-state="fail"] h3 { color: #fca5a5; }
+.obsidian-analytics-dashboard .preview-verification[data-state="blocked"] h3 { color: #fcd34d; }
+.obsidian-analytics-dashboard .preview-verification ul { display: grid; gap: 7px; list-style: none; }
+.obsidian-analytics-dashboard .preview-verification li { display: grid; grid-template-columns: 1fr auto; gap: 3px 8px; font-size: 11px; }
+.obsidian-analytics-dashboard .preview-verification li span { font-size: 9px; letter-spacing: .06em; opacity: .7; }
+.obsidian-analytics-dashboard .preview-verification li[data-state="fail"] span { color: #fca5a5; }
+.obsidian-analytics-dashboard .preview-verification li[data-state="blocked"] span { color: #fcd34d; }
+.obsidian-analytics-dashboard .preview-verification li small { grid-column: 1 / -1; color: rgb(255 255 255 / .56); line-height: 1.4; }
+.obsidian-analytics-dashboard .preview-verification p { margin: 8px 0 0; color: #fcd34d; font-size: 11px; line-height: 1.45; }
+.obsidian-analytics-dashboard .preview-verification > small { display: block; margin-top: 8px; color: rgb(255 255 255 / .4); font: 10px var(--obsidian-analytics-dashboard-font-mono); }
 .obsidian-analytics-dashboard .run-log[data-state="error"] .run-log-result { color: #fca5a5; }
 .obsidian-analytics-dashboard .run-log-bar { position: relative; height: 2px; margin-top: 14px; overflow: hidden; border-radius: 2px; background: rgb(255 255 255 / 0.08); }
 .obsidian-analytics-dashboard .run-log-bar span { position: absolute; inset: 0; width: 35%; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: syn-sweep 1.2s var(--ease-ui) infinite; }

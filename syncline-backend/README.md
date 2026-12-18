@@ -235,3 +235,16 @@ Workspaces can use any provider, key and model. Anthropic, OpenAI, Google, Groq,
 Together and Fireworks are built in; "Other" takes any public https URL that speaks the OpenAI chat or Anthropic
 Messages format. Options a model refuses are dropped, and requests shrink to fit its limits. The monthly cap works only
 where cost is known: Claude models and OpenRouter.
+
+## Preview verification core
+
+`app/preview_verify.py` defines the PASS/FAIL/BLOCKED gate for rendered preview evidence. It validates immutable source
+provenance, Doc Console render completion, bounded artifact bundles, and OpenAPI structure, then compares named
+candidate checks with a baseline from the same product, surface, country, docs SHA, policy revision and Doc Console
+revision to separate introduced failures from pre-existing ones.
+An authenticated server-side adapter can call `verify_and_record(run_ref, candidate, baseline)` to persist the result
+on the existing Syncline run.
+It does not execute repository code. Run records and the dashboard can carry the gate result, but this core is not yet
+called by a Doc Console adapter: Doc Console source, the real preview contract, and baseline selection are still
+needed before the gate can verify an actual Razorpay preview. Until then the run marks preview verification
+`not_configured`, and a Syncline scan is not a publication approval.
